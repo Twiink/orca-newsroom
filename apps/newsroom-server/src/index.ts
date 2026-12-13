@@ -8,10 +8,12 @@ import {
   SourceRegistry
 } from "@orca-newsroom/adapter-sources";
 import { buildServer } from "./app.js";
+import { NewsroomScheduler } from "./scheduler.js";
 import { InMemoryLedgerStore, PostgresLedgerStore, type LedgerStore } from "./store/index.js";
 
 export { buildServer } from "./app.js";
 export * from "./auth.js";
+export * from "./scheduler.js";
 export * from "./store/index.js";
 
 function buildRegistryFromEnv(): SourceRegistry {
@@ -96,10 +98,25 @@ async function main(): Promise<void> {
     store = new InMemoryLedgerStore();
   }
 
+  const registry = buildRegistryFromEnv();
+  const scheduler = new NewsroomScheduler({
+    registry,
+    store,
+    timezone: process.env["NEWSROOM_TIMEZONE"] ?? "Asia/Shanghai",
+    pollIntervalMinutes: Number(process.env["NEWSROOM_POLL_INTERVAL_MINUTES"] ?? "15"),
+    morningCutoff: process.env["NEWSROOM_MORNING_CUTOFF"] ?? "08:45",
+    eveningCutoff: process.env["NEWSROOM_EVENING_CUTOFF"] ?? "20:45",
+    logger: {
+      info: (msg, meta) => console.log(`[scheduler] ${msg}`, meta ?? ""),
+      error: (msg, meta) => console.error(`[scheduler] ${msg}`, meta ?? "")
+    }
+  });
+
   const app = buildServer({
     logger: true,
-    sourceRegistry: buildRegistryFromEnv(),
+    sourceRegistry: registry,
     store,
+    scheduler,
     auth: {
       readToken: process.env["NEWSROOM_READ_TOKEN"],
       syncToken: process.env["NEWSROOM_SYNC_TOKEN"],
@@ -108,7 +125,12 @@ async function main(): Promise<void> {
     idailyWebhookEnabled: process.env["NEWSROOM_IDAILY_WEBHOOK_ENABLED"] === "true"
   });
 
+  if (process.env["NEWSROOM_SCHEDULER_ENABLED"] !== "false") {
+    scheduler.start();
+  }
+
   const shutdown = async () => {
+    scheduler.stop();
     await app.close();
     await store.close();
   };

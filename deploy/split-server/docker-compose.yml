@@ -1,4 +1,6 @@
-# 云端 Server 独立部署模板（通过本机回环端口交给反向代理统一承载 HTTPS）
+# 云端 Server 独立部署模板（仅暴露本机回环端口给反向代理承载 HTTPS，数据库与热榜完全内网隔离）
+# 启动：docker compose up -d
+# 同时启用热榜服务：docker compose --profile hotboards up -d
 services:
   postgres:
     image: postgres:16-alpine
@@ -32,6 +34,43 @@ services:
       CLEANUP_ARCHIVE_READ_DAYS: "-1"
       CLEANUP_ARCHIVE_UNREAD_DAYS: "-1"
       POLLING_FREQUENCY: "15"
+
+  newsroom-server:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${NEWSROOM_SERVER_BIND_ADDR:-127.0.0.1:8787}:8787"
+    environment:
+      NEWSROOM_SERVER_HOST: "0.0.0.0"
+      NEWSROOM_SERVER_PORT: "8787"
+      NEWSROOM_DATABASE_URL: postgres://${POSTGRES_USER:-newsroom}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-miniflux}?sslmode=disable
+      NEWSROOM_TIMEZONE: ${NEWSROOM_TIMEZONE:-Asia/Shanghai}
+      NEWSROOM_POLL_INTERVAL_MINUTES: ${NEWSROOM_POLL_INTERVAL_MINUTES:-15}
+      NEWSROOM_MORNING_CUTOFF: ${NEWSROOM_MORNING_CUTOFF:-08:45}
+      NEWSROOM_EVENING_CUTOFF: ${NEWSROOM_EVENING_CUTOFF:-20:45}
+      NEWSROOM_READ_TOKEN: ${NEWSROOM_READ_TOKEN:?NEWSROOM_READ_TOKEN is required}
+      NEWSROOM_SYNC_TOKEN: ${NEWSROOM_SYNC_TOKEN:?NEWSROOM_SYNC_TOKEN is required}
+      NEWSROOM_WEBHOOK_TOKEN: ${NEWSROOM_WEBHOOK_TOKEN:-}
+      NEWSROOM_IDAILY_WEBHOOK_ENABLED: ${NEWSROOM_IDAILY_WEBHOOK_ENABLED:-false}
+      MINIFLUX_URL: http://miniflux:8080
+      MINIFLUX_API_KEY: ${MINIFLUX_API_KEY:-}
+      NEWSNOW_URL: ${NEWSNOW_URL:-}
+      DAILYHOT_URL: ${DAILYHOT_URL:-}
+
+  dailyhot:
+    profiles: ["hotboards"]
+    image: imsyy/dailyhot-api:latest
+    restart: unless-stopped
+
+  newsnow:
+    profiles: ["hotboards"]
+    image: ghcr.io/ourongxing/newsnow:latest
+    restart: unless-stopped
 
 volumes:
   postgres_data:

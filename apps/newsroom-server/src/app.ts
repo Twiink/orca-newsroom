@@ -9,12 +9,14 @@ import {
   sha256Hex
 } from "@orca-newsroom/core";
 import { createAuthGuard, type AuthTokensConfig } from "./auth.js";
+import { NewsroomScheduler } from "./scheduler.js";
 import { InMemoryLedgerStore, type LedgerStore } from "./store/index.js";
 
 export interface BuildServerOptions {
   logger?: boolean;
   sourceRegistry?: SourceRegistry;
   store?: LedgerStore;
+  scheduler?: NewsroomScheduler;
   auth?: AuthTokensConfig;
   idailyWebhookEnabled?: boolean;
 }
@@ -126,6 +128,12 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   });
   const registry = options.sourceRegistry ?? new SourceRegistry();
   const store = options.store ?? new InMemoryLedgerStore();
+  const scheduler =
+    options.scheduler ??
+    new NewsroomScheduler({
+      registry,
+      store
+    });
   const requireScope = createAuthGuard(options.auth ?? {});
   const idailyEnabled = options.idailyWebhookEnabled ?? false;
 
@@ -484,6 +492,28 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       return reply.code(404).send({ error: "not_found", message: "Brief revision not found" });
     }
     return { ok: true };
+  });
+
+  app.post("/api/v1/scheduler/poll", { preHandler: requireScope("sync") }, async () => {
+    return await scheduler.runPollOnce();
+  });
+
+  app.post("/api/v1/scheduler/freeze-now", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = z
+      .object({
+        editionId: EDITION_ID_SCHEMA,
+        windowStart: z.string().optional(),
+        windowEnd: z.string().optional()
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const window =
+      parsed.data.windowStart && parsed.data.windowEnd
+        ? { windowStart: parsed.data.windowStart, windowEnd: parsed.data.windowEnd }
+        : undefined;
+    return await scheduler.runFreezeEdition(parsed.data.editionId as EditionId, window);
   });
 
   // --- Optional isolated Webhook Receiver (iDaily) ---

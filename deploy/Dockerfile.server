@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1.7
+# Orca Newsroom (newsroom-server) 生产多阶段 Dockerfile
+
+FROM node:22-alpine AS base
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@12.8.1 --activate
+WORKDIR /app
+
+# Stage 1: 安装完整工作区依赖以支持 TypeScript 编译
+FROM base AS builder
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/core/package.json ./packages/core/
+COPY packages/client-sdk/package.json ./packages/client-sdk/
+COPY adapters/sources/package.json ./adapters/sources/
+COPY adapters/channels/package.json ./adapters/channels/
+COPY adapters/vault-sync/package.json ./adapters/vault-sync/
+COPY apps/newsroom-server/package.json ./apps/newsroom-server/
+COPY apps/newsroom-mcp/package.json ./apps/newsroom-mcp/
+COPY apps/newsroom-archive/package.json ./apps/newsroom-archive/
+
+RUN pnpm install --frozen-lockfile
+
+COPY packages/contracts ./packages/contracts
+COPY packages/core ./packages/core
+COPY adapters/sources ./adapters/sources
+COPY apps/newsroom-server ./apps/newsroom-server
+
+RUN pnpm --filter @orca-newsroom/server... build
+
+# Stage 2: 仅安装 newsroom-server 及其内部依赖的生产依赖
+FROM base AS prod-deps
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/core/package.json ./packages/core/
+COPY adapters/sources/package.json ./adapters/sources/
+COPY apps/newsroom-server/package.json ./apps/newsroom-server/
+
+RUN pnpm install --prod --frozen-lockfile --filter @orca-newsroom/server...
+
+# Stage 3: 最小非 root 生产运行镜像
+FROM node:22-alpine AS runtime
+ENV NODE_ENV=production
+ENV NEWSROOM_SERVER_HOST=0.0.0.0
+ENV NEWSROOM_SERVER_PORT=8787
+WORKDIR /app
+
+COPY --chown=node:node --from=prod-deps /app/package.json /app/pnpm-workspace.yaml ./
+COPY --chown=node:node --from=prod-deps /app/node_modules ./node_modules
+
+COPY --chown=node:node --from=prod-deps /app/packages/contracts/package.json ./packages/contracts/
+COPY --chown=node:node --from=builder /app/packages/contracts/dist ./packages/contracts/dist
+
+COPY --chown=node:node --from=prod-deps /app/packages/core/package.json ./packages/core/
+COPY --chown=node:node --from=prod-deps /app/packages/core/node_modules ./packages/core/node_modules
+COPY --chown=node:node --from=builder /app/packages/core/dist ./packages/core/dist
+
+COPY --chown=node:node --from=prod-deps /app/adapters/sources/package.json ./adapters/sources/
+COPY --chown=node:node --from=prod-deps /app/adapters/sources/node_modules ./adapters/sources/node_modules
+COPY --chown=node:node --from=builder /app/adapters/sources/dist ./adapters/sources/dist
+
+COPY --chown=node:node --from=prod-deps /app/apps/newsroom-server/package.json ./apps/newsroom-server/
+COPY --chown=node:node --from=prod-deps /app/apps/newsroom-server/node_modules ./apps/newsroom-server/node_modules
+COPY --chown=node:node --from=builder /app/apps/newsroom-server/dist ./apps/newsroom-server/dist
+COPY --chown=node:node --from=builder /app/apps/newsroom-server/migrations ./apps/newsroom-server/migrations
+
+USER node
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.NEWSROOM_SERVER_PORT || 8787) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "apps/newsroom-server/dist/index.js"]

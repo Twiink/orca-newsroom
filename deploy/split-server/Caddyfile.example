@@ -1,0 +1,10 @@
+# 反向代理示例（Caddy），将示例域名替换为你自己的域名后使用
+# PostgreSQL、DailyHotApi 与 NewsNow 留在 Docker 内网，不暴露至公网。
+
+newsroom.example.org {
+    reverse_proxy 127.0.0.1:8787
+}
+
+rss.example.org {
+    reverse_proxy 127.0.0.1:8080
+}
