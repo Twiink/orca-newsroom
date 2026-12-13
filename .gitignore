@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Environment & secrets (never commit credentials or local runtime configs)
+.env
+.env.*
+!.env.example
+config/newsroom.toml
+config/*.local.toml
+
+# Local runtime caches, SQLite indexes, staging & logs
+.newsroom/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+logs/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

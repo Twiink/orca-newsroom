@@ -1,0 +1,23 @@
+{
+  "name": "@orca-newsroom/archive",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "newsroom": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist *.tsbuildinfo"
+  },
+  "dependencies": {
+    "@orca-newsroom/adapter-channels": "workspace:*",
+    "@orca-newsroom/adapter-vault-sync": "workspace:*",
+    "@orca-newsroom/client-sdk": "workspace:*",
+    "@orca-newsroom/contracts": "workspace:*",
+    "@orca-newsroom/core": "workspace:*",
+    "smol-toml": "^1.9.1"
+  }
+}

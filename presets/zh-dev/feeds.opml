@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Orca Newsroom Default Developer Feeds (zh-dev)</title>
+  </head>
+  <body>
+    <outline text="海外技术社区" title="海外技术社区">
+      <outline type="rss" text="Hacker News" title="Hacker News" xmlUrl="https://news.ycombinator.com/rss" htmlUrl="https://news.ycombinator.com/"/>
+      <outline type="rss" text="Lobsters" title="Lobsters" xmlUrl="https://lobste.rs/rss" htmlUrl="https://lobste.rs/"/>
+      <outline type="rss" text="Hugging Face Forums" title="Hugging Face Forums" xmlUrl="https://discuss.huggingface.co/latest.rss" htmlUrl="https://discuss.huggingface.co/"/>
+    </outline>
+    <outline text="优质技术阅读" title="优质技术阅读">
+      <outline type="rss" text="BestBlogs 编程精选 (>=85)" title="BestBlogs 编程精选 (>=85)" xmlUrl="https://www.bestblogs.dev/zh/feeds/rss?category=programming&amp;type=article&amp;minScore=85" htmlUrl="https://www.bestblogs.dev/"/>
+      <outline type="rss" text="GitHub Changelog" title="GitHub Changelog" xmlUrl="https://github.blog/changelog/feed/" htmlUrl="https://github.blog/changelog/"/>
+    </outline>
+    <outline text="国内开发社区" title="国内开发社区">
+      <outline type="rss" text="V2EX 程序员" title="V2EX 程序员" xmlUrl="https://www.v2ex.com/feed/programmer.xml" htmlUrl="https://www.v2ex.com/go/programmer"/>
+      <outline type="rss" text="开源中国资讯" title="开源中国资讯" xmlUrl="https://www.oschina.net/news/rss" htmlUrl="https://www.oschina.net/news"/>
+      <outline type="rss" text="TesterHome" title="TesterHome" xmlUrl="https://testerhome.com/topics/feed" htmlUrl="https://testerhome.com/"/>
+    </outline>
+    <outline text="AI 聚合" title="AI 聚合">
+      <outline type="rss" text="AIHOT 全部动态" title="AIHOT 全部动态" xmlUrl="https://aihot.news/feed/all.xml" htmlUrl="https://aihot.news/"/>
+      <outline type="rss" text="AIHOT 日报" title="AIHOT 日报" xmlUrl="https://aihot.news/feed/daily.xml" htmlUrl="https://aihot.news/"/>
+    </outline>
+  </body>
+</opml>

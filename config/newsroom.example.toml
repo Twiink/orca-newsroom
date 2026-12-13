@@ -1,0 +1,63 @@
+# Orca Newsroom（知讯）声明式配置模板
+# 复制为 config/newsroom.toml 使用；真实凭据请通过环境变量或系统凭据库（Keychain / libsecret）提供，不要明文提交。
+
+[general]
+project_name = "知讯"
+timezone = "Asia/Shanghai"
+preset = "zh-dev"
+locale = "zh-CN"
+
+[schedule]
+morning_precompile = "08:00"
+morning_cutoff = "08:45"
+morning_publish = "09:00"
+evening_precompile = "20:00"
+evening_cutoff = "20:45"
+evening_publish = "21:00"
+breaking_check_cron = "*/2 * * * *"
+
+[server]
+# 云端 VPS 或本机单机 Docker 地址（单机模式默认 http://127.0.0.1:8787）
+base_url = "http://127.0.0.1:8787"
+# 环境变量名引用，避免明文落盘
+read_token_env = "NEWSROOM_READ_TOKEN"
+sync_token_env = "NEWSROOM_SYNC_TOKEN"
+retention_days = 90
+
+[client]
+# 单活冷迁移标识；留空时由 newsroom init 自动生成
+client_id = ""
+# 本地纯可重建缓存与 Staging 目录（必须位于 Obsidian 仓库之外）
+data_dir = "~/.local/share/orca-newsroom"
+
+[vault]
+# 专用 Obsidian 资讯仓库根目录（绝不指向包含其他私人笔记的仓库）
+path = "~/Documents/NewsroomVault"
+unicode_normalization = "NFC"
+
+[vault.sync]
+# 首期支持 "git"，后续可扩展 "s3"
+adapter = "git"
+auto_commit = true
+auto_push = true
+remote = "origin"
+branch = "main"
+
+[channel]
+# 首期默认 "orca-chat"，后续可扩展 "telegram" / "feishu" / "webhook"
+adapter = "orca-chat"
+
+[channel.orca]
+bot_name = "知讯"
+agent = "codex"
+runs_in = "chat"
+
+[sources]
+# 所有第三方信源均为可插拔开关，按免费可用性自行启用
+miniflux_enabled = true
+hacker_news_api_enabled = true
+newsnow_enabled = true
+dailyhot_enabled = true
+follow_builders_enabled = true
+aihot_enabled = true
+idaily_webhook_enabled = false

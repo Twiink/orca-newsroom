@@ -1,0 +1,27 @@
+{
+  "name": "orca-newsroom",
+  "version": "0.1.0",
+  "private": true,
+  "description": "面向开发者的开源个人全球资讯系统（知讯），基于 Orca、Codex、MCP 与 Obsidian，支持多源聚合、早晚报、事件追踪与跨设备单活冷迁移。",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.8.1",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "pnpm -r clean",
+    "newsroom": "pnpm --filter @orca-newsroom/archive exec tsx src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
