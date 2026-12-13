@@ -1,17 +1,181 @@
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { expandHomeDir, loadTomlConfig } from "../src/doctor.js";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RankingBoardSnapshot } from "@orca-newsroom/contracts";
+import { parseMarkdownNote, sha256Hex, StagingQueue } from "@orca-newsroom/core";
+import {
+  buildOrcaBootstrapPlan,
+  expandHomeDir,
+  initWorkspace,
+  loadNewsroomConfig,
+  syncWorkspace,
+  VaultArchiver
+} from "../src/index.js";
 
-describe("newsroom-archive config", () => {
-  it("parses newsroom.example.toml cleanly", async () => {
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("newsroom-archive config, vault archiver, sync & Orca bootstrap", () => {
+  it("parses newsroom.example.toml and expands tilde paths", async () => {
     const examplePath = path.resolve(process.cwd(), "config/newsroom.example.toml");
-    const parsed = await loadTomlConfig(examplePath);
-    expect((parsed["general"] as Record<string, unknown>)["timezone"]).toBe("Asia/Shanghai");
-    expect((parsed["vault"] as Record<string, unknown>)["unicode_normalization"]).toBe("NFC");
-    expect((parsed["channel"] as Record<string, unknown>)["adapter"]).toBe("orca-chat");
+    const parsed = await loadNewsroomConfig(examplePath);
+    expect(parsed.general.timezone).toBe("Asia/Shanghai");
+    expect(parsed.vault.unicodeNormalization).toBe("NFC");
+    expect(parsed.channel.adapter).toBe("orca-chat");
+    expect(expandHomeDir("~/Documents/Vault")).not.toContain("~");
   });
 
-  it("expands tilde paths", () => {
-    expect(expandHomeDir("~/Documents/Vault")).not.toContain("~");
+  it("initializes vault without overwriting manual edits and archives briefs, rankings, and drafts", async () => {
+    const vaultRoot = await makeTempDir("newsroom-vault-");
+    const presetDir = path.resolve(process.cwd(), "presets/zh-dev");
+    const archiver = new VaultArchiver(vaultRoot);
+
+    const init1 = await archiver.initializeVault(presetDir);
+    expect(init1.createdDirs).toBeGreaterThan(10);
+    expect(init1.copiedFiles).toContain("00-首页/阅读偏好.md");
+
+    // User manually edits preferences -> second init MUST preserve it
+    const prefPath = path.join(vaultRoot, "00-首页/阅读偏好.md");
+    await fs.appendFile(prefPath, "\n- 我的手写备注：重点关注 Rust 异步运行时\n");
+    await archiver.initializeVault(presetDir);
+    const prefAfter = await fs.readFile(prefPath, "utf8");
+    expect(prefAfter).toContain("重点关注 Rust 异步运行时");
+
+    // Archive brief + revision
+    const b1 = await archiver.archiveBrief({
+      source: "iDaily",
+      channel: "开发",
+      issueId: "idaily-dev-20261213-0800",
+      revision: 1,
+      title: "今日简报 · 开发",
+      publishedAt: "2026-12-13T08:00:00+08:00",
+      receivedAt: "2026-12-13T08:00:03+08:00",
+      contentHash: sha256Hex("v1"),
+      rawMarkdown: "# 今日简报 · 开发\n\nNovaKit 提案。",
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    const b2 = await archiver.archiveBrief({
+      source: "iDaily",
+      channel: "开发",
+      issueId: "idaily-dev-20261213-0800",
+      revision: 2,
+      title: "今日简报 · 开发",
+      publishedAt: "2026-12-13T08:00:00+08:00",
+      receivedAt: "2026-12-13T08:05:00+08:00",
+      contentHash: sha256Hex("v2"),
+      rawMarkdown: "# 今日简报 · 开发\n\nNovaKit 提案（修订）。",
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    expect(b1.relativePath).not.toBe(b2.relativePath);
+    expect(b2.relativePath).toContain("(修订2)");
+
+    // Archive morning + evening rankings with comparable diff table
+    const amSnap: RankingBoardSnapshot = {
+      snapshotId: "ranking-2026-12-13-am",
+      editionId: "2026-12-13-AM",
+      boardId: "github-trending-today",
+      boardName: "GitHub Trending",
+      platform: "github",
+      boardKind: "trending",
+      period: "daily",
+      adapter: "newsnow",
+      capturedAt: "2026-12-13T08:45:00+08:00",
+      upstreamLimit: 30,
+      isCached: false,
+      status: "ok",
+      items: [
+        { rank: 1, itemId: "demo/AlphaDB", title: "AlphaDB", url: "https://example.org/a", metricValue: 1850 },
+        { rank: 3, itemId: "demo/NovaKit", title: "NovaKit", url: "https://example.org/n", metricValue: 980 }
+      ]
+    };
+    const pmSnap: RankingBoardSnapshot = {
+      ...amSnap,
+      snapshotId: "ranking-2026-12-13-pm",
+      editionId: "2026-12-13-PM",
+      capturedAt: "2026-12-13T20:45:00+08:00",
+      items: [
+        { rank: 1, itemId: "demo/NovaKit", title: "NovaKit", url: "https://example.org/n", metricValue: 2850 }
+      ]
+    };
+    await archiver.archiveRankingEdition("2026-12-13-AM", [amSnap]);
+    const pmRank = await archiver.archiveRankingEdition("2026-12-13-PM", [pmSnap], [amSnap]);
+    const pmRankContent = await fs.readFile(path.join(vaultRoot, pmRank.relativePath), "utf8");
+    expect(pmRankContent).toContain("↑2");
+    expect(pmRankContent).toContain("对照 [[2026-12-13 早间榜单|当日早间快照]]");
+
+    // Archive complete report draft
+    const reportMd = "# 全球开发者日报 · 2026-12-13\n\n重要进展正文。 ^ev-novakit-4-runtime";
+    const rep = await archiver.archiveEditionDraft({
+      editionId: "2026-12-13-AM",
+      revision: 1,
+      finalizedAt: "2026-12-13T08:58:00+08:00",
+      preferenceRevision: "topics-1/preferences-1",
+      markdown: reportMd,
+      contentSha256: sha256Hex(reportMd),
+      eventUpdates: [],
+      completeMarker: true
+    });
+    const parsedReport = parseMarkdownNote(await fs.readFile(path.join(vaultRoot, rep.relativePath), "utf8"));
+    expect(parsedReport.frontmatter["edition_id"]).toBe("2026-12-13-AM");
+    expect(parsedReport.body).toContain("^ev-novakit-4-runtime");
+  });
+
+  it("initializes workspace, syncs staged drafts into vault + FTS, and builds Orca bootstrap plan", async () => {
+    const tmpRoot = await makeTempDir("newsroom-ws-");
+    const configPath = path.join(tmpRoot, "newsroom.toml");
+    const vaultPath = path.join(tmpRoot, "vault");
+
+    const initRes = await initWorkspace({
+      configPath,
+      exampleConfigPath: path.resolve(process.cwd(), "config/newsroom.example.toml"),
+      presetDir: path.resolve(process.cwd(), "presets/zh-dev"),
+      vaultPath
+    });
+    expect(initRes.indexedCount).toBeGreaterThanOrEqual(5);
+
+    const cfg = await loadNewsroomConfig(configPath);
+    cfg.client.dataDir = path.join(tmpRoot, "data");
+
+    const staging = new StagingQueue(cfg.client.dataDir);
+    const md = "# 全球开发者日报 · 2026-12-13\n\n通过受控 Staging 归档。";
+    await staging.stageEditionDraft({
+      editionId: "2026-12-13-AM",
+      revision: 1,
+      finalizedAt: "2026-12-13T08:58:00+08:00",
+      preferenceRevision: "topics-1/preferences-1",
+      markdown: md,
+      contentSha256: sha256Hex(md),
+      eventUpdates: [],
+      completeMarker: true
+    });
+
+    const summary = await syncWorkspace({
+      config: cfg,
+      skipRemote: true,
+      skipGitSync: true
+    });
+    expect(summary.archivedDrafts).toBe(1);
+    expect(summary.indexedNotes).toBeGreaterThanOrEqual(6);
+
+    const plan = buildOrcaBootstrapPlan(cfg, { mcpCommand: "node /abs/newsroom-mcp.js" });
+    expect(plan).toHaveLength(4);
+    expect(plan[0]?.args).toContain("tools");
+    expect(plan[1]?.args).toContain("--runs-in");
+    expect(plan[1]?.args).toContain("chat");
+    expect(plan[3]?.args).toContain("--precheck");
+    expect(plan[3]?.args).toContain("newsroom check-breaking");
   });
 });

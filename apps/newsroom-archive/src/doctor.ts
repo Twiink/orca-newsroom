@@ -1,29 +1,14 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { parse as parseToml } from "smol-toml";
 import { OrcaChatChannel } from "@orca-newsroom/adapter-channels";
 import { GitVaultSyncAdapter } from "@orca-newsroom/adapter-vault-sync";
+import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
+import { loadNewsroomConfig, resolveDefaultConfigPath } from "./config.js";
+
+export { expandHomeDir } from "./config.js";
 
 export interface DoctorCheckItem {
   name: string;
   ok: boolean;
   details: string;
-}
-
-export function expandHomeDir(inputPath: string): string {
-  if (inputPath === "~") {
-    return os.homedir();
-  }
-  if (inputPath.startsWith("~/")) {
-    return path.join(os.homedir(), inputPath.slice(2));
-  }
-  return inputPath;
-}
-
-export async function loadTomlConfig(configPath: string): Promise<Record<string, unknown>> {
-  const raw = await fs.readFile(configPath, "utf8");
-  return parseToml(raw) as Record<string, unknown>;
 }
 
 export async function runDoctor(options: { configPath?: string } = {}): Promise<DoctorCheckItem[]> {
@@ -42,36 +27,42 @@ export async function runDoctor(options: { configPath?: string } = {}): Promise<
     details: `OS=${platform} (Stage 1-2 targets Linux & macOS; Windows planned in Stage 3)`
   });
 
-  const orcaChannel = new OrcaChatChannel({ botName: "知讯" });
-  const orcaHealth = await orcaChannel.healthCheck();
-  checks.push({
-    name: "orca-cli",
-    ok: orcaHealth.ok,
-    details: orcaHealth.details
-  });
+  const configPath = resolveDefaultConfigPath(options.configPath);
+  let botName = "知讯";
 
-  const baseDir = process.env["INIT_CWD"] || process.cwd();
-  const configPath =
-    options.configPath ??
-    process.env["NEWSROOM_CONFIG"] ??
-    path.resolve(baseDir, "config/newsroom.toml");
   try {
-    const parsed = await loadTomlConfig(configPath);
+    const config = await loadNewsroomConfig(configPath);
+    botName = config.channel.orca?.botName ?? config.general.projectName;
     checks.push({
       name: "config",
       ok: true,
-      details: `Loaded ${configPath}`
+      details: `Loaded ${configPath} (timezone=${config.general.timezone}, vault=${config.vault.path})`
     });
-    const vaultSection = parsed["vault"] as Record<string, unknown> | undefined;
-    const vaultPathRaw = typeof vaultSection?.["path"] === "string" ? vaultSection["path"] : "";
-    if (vaultPathRaw) {
-      const resolvedVault = expandHomeDir(vaultPathRaw);
-      const gitAdapter = new GitVaultSyncAdapter();
-      const gitHealth = await gitAdapter.healthCheck(resolvedVault);
+
+    const gitAdapter = new GitVaultSyncAdapter();
+    const gitHealth = await gitAdapter.healthCheck(config.vault.path);
+    checks.push({
+      name: "vault-git",
+      ok: gitHealth.ok,
+      details: gitHealth.details
+    });
+
+    try {
+      const client = new NewsroomServerClient({
+        baseUrl: config.server.baseUrl,
+        token: process.env[config.server.readTokenEnv]
+      });
+      const srv = await client.healthCheck();
       checks.push({
-        name: "vault-git",
-        ok: gitHealth.ok,
-        details: gitHealth.details
+        name: "server",
+        ok: srv.ok,
+        details: `${config.server.baseUrl} reachable (${srv.service} ${srv.version})`
+      });
+    } catch (err) {
+      checks.push({
+        name: "server",
+        ok: false,
+        details: `${config.server.baseUrl} unreachable: ${err instanceof Error ? err.message : String(err)}`
       });
     }
   } catch {
@@ -81,6 +72,14 @@ export async function runDoctor(options: { configPath?: string } = {}): Promise<
       details: `Config not found at ${configPath} (copy config/newsroom.example.toml or run newsroom init)`
     });
   }
+
+  const orcaChannel = new OrcaChatChannel({ botName });
+  const orcaHealth = await orcaChannel.healthCheck();
+  checks.push({
+    name: "orca-cli",
+    ok: orcaHealth.ok,
+    details: orcaHealth.details
+  });
 
   return checks;
 }
