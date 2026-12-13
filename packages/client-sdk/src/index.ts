@@ -35,6 +35,18 @@ export interface ServerBriefRecord extends BriefDocument {
   syncedAt: string | null;
 }
 
+export interface ServerBreakingCandidate {
+  candidateKey: string;
+  sourceId: string;
+  title: string;
+  canonicalUrl: string;
+  factHash: string;
+  detectedAt: string;
+  status: "pending" | "dispatched" | "dismissed" | "superseded";
+  eventId?: string | null;
+  payload: Record<string, unknown>;
+}
+
 export class NewsroomServerClient {
   private readonly baseUrl: string;
   private readonly token?: string;
@@ -185,5 +197,22 @@ export class NewsroomServerClient {
 
   async heartbeatLease(clientId: string): Promise<{ ok: boolean; activeClientId: string | null }> {
     return await this.request("POST", "/api/v1/leases/heartbeat", { clientId });
+  }
+
+  async listPendingBreakingCandidates(
+    limit = 10
+  ): Promise<{ candidates: ServerBreakingCandidate[]; count: number }> {
+    return await this.request("GET", `/api/v1/breaking/pending?limit=${limit}`);
+  }
+
+  async recordBreakingDelivery(input: {
+    candidateKey?: string;
+    eventId: string;
+    factHash: string;
+    channel: string;
+    summary: string;
+    evidenceUrls: string[];
+  }): Promise<{ deduplicated: boolean }> {
+    return await this.request("POST", "/api/v1/breaking/deliveries", input);
   }
 }

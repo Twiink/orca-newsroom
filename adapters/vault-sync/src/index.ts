@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { VaultSyncAdapter, VaultSyncResult } from "@orca-newsroom/contracts";
 
+export * from "./s3.js";
+
 const execFileAsync = promisify(execFile);
 
 export interface GitVaultSyncOptions {

@@ -151,7 +151,23 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (cmd === "check-breaking") {
-    return 1;
+    // 供 Orca --precheck 使用：仅在 Server 返回 >=1 条待核实高优先级候选时退出 0 唤醒 Bot；
+    // 无候选、未配置或 Server 不可达时静默退出 1（Orca 记为 skipped_precheck，零模型消耗）。
+    try {
+      const config = await loadNewsroomConfig(configPath);
+      const client = new NewsroomServerClient({
+        baseUrl: config.server.baseUrl,
+        token: process.env[config.server.readTokenEnv]
+      });
+      const res = await client.listPendingBreakingCandidates(5);
+      if (res.count > 0) {
+        process.stdout.write(JSON.stringify(res) + "\n");
+        return 0;
+      }
+      return 1;
+    } catch {
+      return 1;
+    }
   }
 
   process.stderr.write(`Unknown command: ${cmd}\n`);

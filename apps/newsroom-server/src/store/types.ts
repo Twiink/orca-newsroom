@@ -55,6 +55,27 @@ export interface EditionStateUpdate {
   publishedAt?: string;
 }
 
+export interface BreakingCandidateRecord {
+  candidateKey: string;
+  sourceId: string;
+  title: string;
+  canonicalUrl: string;
+  factHash: string;
+  detectedAt: string;
+  status: "pending" | "dispatched" | "dismissed" | "superseded";
+  eventId?: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface BreakingDeliveryRecord {
+  eventId: string;
+  factHash: string;
+  channel: string;
+  deliveredAt: string;
+  summary: string;
+  evidenceUrls: string[];
+}
+
 export interface LedgerStore {
   close(): Promise<void>;
 
@@ -86,4 +107,18 @@ export interface LedgerStore {
   saveBrief(brief: BriefDocument): Promise<{ record: BriefRecord; created: boolean }>;
   listBriefs(params: { source?: string; channel?: string; unsyncedOnly?: boolean; limit?: number }): Promise<BriefRecord[]>;
   markBriefSynced(source: string, channel: string, issueId: string, revision: number): Promise<boolean>;
+
+  // Breaking News Candidates & Deduplicated Deliveries
+  enqueueBreakingCandidate(
+    input: Omit<BreakingCandidateRecord, "detectedAt" | "status">
+  ): Promise<{ record: BreakingCandidateRecord; created: boolean }>;
+  listPendingBreakingCandidates(limit?: number): Promise<BreakingCandidateRecord[]>;
+  updateBreakingCandidateStatus(
+    candidateKey: string,
+    status: BreakingCandidateRecord["status"],
+    eventId?: string
+  ): Promise<boolean>;
+  recordBreakingDelivery(
+    input: Omit<BreakingDeliveryRecord, "deliveredAt">
+  ): Promise<{ record: BreakingDeliveryRecord; deduplicated: boolean }>;
 }

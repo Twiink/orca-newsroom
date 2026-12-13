@@ -9,6 +9,8 @@ import type {
 } from "@orca-newsroom/contracts";
 import type {
   ArticleSearchParams,
+  BreakingCandidateRecord,
+  BreakingDeliveryRecord,
   BriefRecord,
   EditionRecord,
   EditionStateUpdate,
@@ -25,6 +27,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly editions = new Map<EditionId, EditionRecord>();
   private readonly rankings = new Map<string, RankingBoardSnapshot>();
   private readonly briefs = new Map<string, BriefRecord>();
+  private readonly breakingCandidates = new Map<string, BreakingCandidateRecord>();
+  private readonly breakingDeliveries = new Map<string, BreakingDeliveryRecord>();
 
   async close(): Promise<void> {
     // No external resources to close
@@ -261,5 +265,58 @@ export class InMemoryLedgerStore implements LedgerStore {
     if (!existing) return false;
     existing.syncedAt = new Date().toISOString();
     return true;
+  }
+
+  async enqueueBreakingCandidate(
+    input: Omit<BreakingCandidateRecord, "detectedAt" | "status">
+  ): Promise<{ record: BreakingCandidateRecord; created: boolean }> {
+    const existing = this.breakingCandidates.get(input.candidateKey);
+    if (existing) {
+      return { record: { ...existing }, created: false };
+    }
+    const record: BreakingCandidateRecord = {
+      ...input,
+      detectedAt: new Date().toISOString(),
+      status: "pending"
+    };
+    this.breakingCandidates.set(input.candidateKey, record);
+    return { record: { ...record }, created: true };
+  }
+
+  async listPendingBreakingCandidates(limit = 20): Promise<BreakingCandidateRecord[]> {
+    return [...this.breakingCandidates.values()]
+      .filter((c) => c.status === "pending")
+      .sort((a, b) => a.detectedAt.localeCompare(b.detectedAt))
+      .slice(0, limit);
+  }
+
+  async updateBreakingCandidateStatus(
+    candidateKey: string,
+    status: BreakingCandidateRecord["status"],
+    eventId?: string
+  ): Promise<boolean> {
+    const existing = this.breakingCandidates.get(candidateKey);
+    if (!existing) return false;
+    existing.status = status;
+    if (eventId !== undefined) {
+      existing.eventId = eventId;
+    }
+    return true;
+  }
+
+  async recordBreakingDelivery(
+    input: Omit<BreakingDeliveryRecord, "deliveredAt">
+  ): Promise<{ record: BreakingDeliveryRecord; deduplicated: boolean }> {
+    const key = `${input.eventId}::${input.factHash}::${input.channel}`;
+    const existing = this.breakingDeliveries.get(key);
+    if (existing) {
+      return { record: { ...existing }, deduplicated: true };
+    }
+    const record: BreakingDeliveryRecord = {
+      ...input,
+      deliveredAt: new Date().toISOString()
+    };
+    this.breakingDeliveries.set(key, record);
+    return { record: { ...record }, deduplicated: false };
   }
 }

@@ -2,7 +2,12 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { SourceRegistry } from "@orca-newsroom/adapter-sources";
 import type { EditionId, EditionManifest } from "@orca-newsroom/contracts";
-import { compareRankingSnapshots, parseEditionId, sha256Hex } from "@orca-newsroom/core";
+import {
+  compareRankingSnapshots,
+  evaluateBreakingCandidate,
+  parseEditionId,
+  sha256Hex
+} from "@orca-newsroom/core";
 import { createAuthGuard, type AuthTokensConfig } from "./auth.js";
 import { InMemoryLedgerStore, type LedgerStore } from "./store/index.js";
 
@@ -98,6 +103,21 @@ const IdailyWebhookSchema = z.object({
   channel: z.string().default("待识别"),
   issueId: z.string().optional(),
   publishedAt: z.string().optional()
+});
+
+const RecordBreakingDeliverySchema = z.object({
+  candidateKey: z.string().min(1).optional(),
+  eventId: z.string().min(1),
+  factHash: z.string().min(8),
+  channel: z.string().min(1),
+  summary: z.string().min(1),
+  evidenceUrls: z.array(z.string().url()).default([])
+});
+
+const DismissBreakingSchema = z.object({
+  candidateKey: z.string().min(1),
+  status: z.enum(["dismissed", "superseded", "dispatched"]).default("dismissed"),
+  eventId: z.string().optional()
 });
 
 export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
@@ -233,6 +253,13 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
     return { briefs, count: briefs.length };
   });
 
+  app.get("/api/v1/breaking/pending", { preHandler: requireScope("read") }, async (request) => {
+    const q = request.query as Record<string, string | undefined>;
+    const limit = q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 50) : 20;
+    const candidates = await store.listPendingBreakingCandidates(limit);
+    return { candidates, count: candidates.length };
+  });
+
   // --- Sync & Ledger Mutation APIs ---
 
   app.post("/api/v1/leases/claim", { preHandler: requireScope("sync") }, async (request, reply) => {
@@ -259,7 +286,68 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
     }
     const stats = await store.upsertArticles(parsed.data.articles);
-    return reply.code(200).send(stats);
+
+    let breakingQueued = 0;
+    for (const article of parsed.data.articles) {
+      const evalRes = evaluateBreakingCandidate(article);
+      if (evalRes.qualified) {
+        const queued = await store.enqueueBreakingCandidate({
+          candidateKey: evalRes.candidateKey,
+          sourceId: article.sourceId,
+          title: article.title,
+          canonicalUrl: article.canonicalUrl,
+          factHash: evalRes.factHash,
+          payload: {
+            reason: evalRes.reason,
+            summary: article.summary ?? null,
+            publishedAt: article.publishedAt ?? null
+          }
+        });
+        if (queued.created) {
+          breakingQueued += 1;
+        }
+      }
+    }
+
+    return reply.code(200).send({ ...stats, breakingQueued });
+  });
+
+  app.post("/api/v1/breaking/deliveries", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = RecordBreakingDeliverySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const res = await store.recordBreakingDelivery({
+      eventId: parsed.data.eventId,
+      factHash: parsed.data.factHash,
+      channel: parsed.data.channel,
+      summary: parsed.data.summary,
+      evidenceUrls: parsed.data.evidenceUrls
+    });
+    if (parsed.data.candidateKey) {
+      await store.updateBreakingCandidateStatus(
+        parsed.data.candidateKey,
+        "dispatched",
+        parsed.data.eventId
+      );
+    }
+    return reply.code(res.deduplicated ? 200 : 201).send(res);
+  });
+
+  app.post("/api/v1/breaking/status", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = DismissBreakingSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const ok = await store.updateBreakingCandidateStatus(
+      parsed.data.candidateKey,
+      parsed.data.status,
+      parsed.data.eventId
+    );
+    if (!ok) {
+      return reply.code(404).send({ error: "not_found", message: "Breaking candidate not found" });
+    }
+    return { ok: true };
   });
 
   app.post("/api/v1/editions/freeze", { preHandler: requireScope("sync") }, async (request, reply) => {

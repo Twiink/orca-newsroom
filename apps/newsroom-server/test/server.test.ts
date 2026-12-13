@@ -168,7 +168,7 @@ describe("newsroom-server auth, leases, ledger & API", () => {
         ]
       }
     });
-    expect(ingest1.json()).toEqual({ inserted: 1, revised: 0, unchanged: 0 });
+    expect(ingest1.json()).toEqual({ inserted: 1, revised: 0, unchanged: 0, breakingQueued: 0 });
 
     const ingest2 = await app.inject({
       method: "POST",
@@ -188,7 +188,7 @@ describe("newsroom-server auth, leases, ledger & API", () => {
         ]
       }
     });
-    expect(ingest2.json()).toEqual({ inserted: 0, revised: 1, unchanged: 0 });
+    expect(ingest2.json()).toEqual({ inserted: 0, revised: 1, unchanged: 0, breakingQueued: 0 });
 
     // 2. Capture AM & PM rankings and compare
     await app.inject({

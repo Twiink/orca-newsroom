@@ -17,6 +17,8 @@ import type {
 } from "@orca-newsroom/contracts";
 import type {
   ArticleSearchParams,
+  BreakingCandidateRecord,
+  BreakingDeliveryRecord,
   BriefRecord,
   EditionRecord,
   EditionStateUpdate,
@@ -648,5 +650,143 @@ export class PostgresLedgerStore implements LedgerStore {
       [source, channel, issueId, revision]
     );
     return (res.rowCount ?? 0) > 0;
+  }
+
+  async enqueueBreakingCandidate(
+    input: Omit<BreakingCandidateRecord, "detectedAt" | "status">
+  ): Promise<{ record: BreakingCandidateRecord; created: boolean }> {
+    const inserted = await this.pool.query(
+      `insert into newsroom.breaking_candidates (
+         candidate_key, source_id, title, canonical_url, fact_hash, event_id, payload_json
+       ) values ($1, $2, $3, $4, $5, $6, $7)
+       on conflict (candidate_key) do nothing
+       returning *`,
+      [
+        input.candidateKey,
+        input.sourceId,
+        input.title,
+        input.canonicalUrl,
+        input.factHash,
+        input.eventId ?? null,
+        JSON.stringify(input.payload)
+      ]
+    );
+    if (inserted.rows[0]) {
+      const r = inserted.rows[0];
+      return {
+        created: true,
+        record: {
+          candidateKey: String(r.candidate_key),
+          sourceId: String(r.source_id),
+          title: String(r.title),
+          canonicalUrl: String(r.canonical_url),
+          factHash: String(r.fact_hash),
+          detectedAt: new Date(r.detected_at).toISOString(),
+          status: r.status as BreakingCandidateRecord["status"],
+          eventId: r.event_id ?? null,
+          payload: (r.payload_json as Record<string, unknown>) ?? {}
+        }
+      };
+    }
+
+    const existing = await this.pool.query(
+      "select * from newsroom.breaking_candidates where candidate_key = $1",
+      [input.candidateKey]
+    );
+    const r = existing.rows[0]!;
+    return {
+      created: false,
+      record: {
+        candidateKey: String(r.candidate_key),
+        sourceId: String(r.source_id),
+        title: String(r.title),
+        canonicalUrl: String(r.canonical_url),
+        factHash: String(r.fact_hash),
+        detectedAt: new Date(r.detected_at).toISOString(),
+        status: r.status as BreakingCandidateRecord["status"],
+        eventId: r.event_id ?? null,
+        payload: (r.payload_json as Record<string, unknown>) ?? {}
+      }
+    };
+  }
+
+  async listPendingBreakingCandidates(limit = 20): Promise<BreakingCandidateRecord[]> {
+    const res = await this.pool.query(
+      `select * from newsroom.breaking_candidates
+       where status = 'pending'
+       order by detected_at asc
+       limit $1`,
+      [limit]
+    );
+    return res.rows.map((r) => ({
+      candidateKey: String(r.candidate_key),
+      sourceId: String(r.source_id),
+      title: String(r.title),
+      canonicalUrl: String(r.canonical_url),
+      factHash: String(r.fact_hash),
+      detectedAt: new Date(r.detected_at).toISOString(),
+      status: r.status as BreakingCandidateRecord["status"],
+      eventId: r.event_id ?? null,
+      payload: (r.payload_json as Record<string, unknown>) ?? {}
+    }));
+  }
+
+  async updateBreakingCandidateStatus(
+    candidateKey: string,
+    status: BreakingCandidateRecord["status"],
+    eventId?: string
+  ): Promise<boolean> {
+    const res = await this.pool.query(
+      `update newsroom.breaking_candidates
+       set status = $2, event_id = coalesce($3, event_id)
+       where candidate_key = $1`,
+      [candidateKey, status, eventId ?? null]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async recordBreakingDelivery(
+    input: Omit<BreakingDeliveryRecord, "deliveredAt">
+  ): Promise<{ record: BreakingDeliveryRecord; deduplicated: boolean }> {
+    const inserted = await this.pool.query(
+      `insert into newsroom.breaking_deliveries (
+         event_id, fact_hash, channel, summary, evidence_urls
+       ) values ($1, $2, $3, $4, $5)
+       on conflict (event_id, fact_hash, channel) do nothing
+       returning *`,
+      [input.eventId, input.factHash, input.channel, input.summary, input.evidenceUrls]
+    );
+    if (inserted.rows[0]) {
+      const r = inserted.rows[0];
+      return {
+        deduplicated: false,
+        record: {
+          eventId: String(r.event_id),
+          factHash: String(r.fact_hash),
+          channel: String(r.channel),
+          deliveredAt: new Date(r.delivered_at).toISOString(),
+          summary: String(r.summary),
+          evidenceUrls: Array.isArray(r.evidence_urls) ? r.evidence_urls : []
+        }
+      };
+    }
+
+    const existing = await this.pool.query(
+      `select * from newsroom.breaking_deliveries
+       where event_id = $1 and fact_hash = $2 and channel = $3`,
+      [input.eventId, input.factHash, input.channel]
+    );
+    const r = existing.rows[0]!;
+    return {
+      deduplicated: true,
+      record: {
+        eventId: String(r.event_id),
+        factHash: String(r.fact_hash),
+        channel: String(r.channel),
+        deliveredAt: new Date(r.delivered_at).toISOString(),
+        summary: String(r.summary),
+        evidenceUrls: Array.isArray(r.evidence_urls) ? r.evidence_urls : []
+      }
+    };
   }
 }
