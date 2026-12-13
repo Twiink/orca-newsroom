@@ -1,0 +1,265 @@
+import type {
+  ArticleCandidate,
+  BriefDocument,
+  ClientLease,
+  EditionId,
+  EditionManifest,
+  RankingBoardSnapshot,
+  SourceDescriptor
+} from "@orca-newsroom/contracts";
+import type {
+  ArticleSearchParams,
+  BriefRecord,
+  EditionRecord,
+  EditionStateUpdate,
+  LedgerStore
+} from "./types.js";
+
+/**
+ * 与 PostgresLedgerStore 契约一致的内存实现，用于单元测试、CI 与无数据库快速本地验证。
+ */
+export class InMemoryLedgerStore implements LedgerStore {
+  private primaryLease: ClientLease | null = null;
+  private readonly sources = new Map<string, SourceDescriptor>();
+  private readonly articles = new Map<string, ArticleCandidate & { revision: number }>();
+  private readonly editions = new Map<EditionId, EditionRecord>();
+  private readonly rankings = new Map<string, RankingBoardSnapshot>();
+  private readonly briefs = new Map<string, BriefRecord>();
+
+  async close(): Promise<void> {
+    // No external resources to close
+  }
+
+  async getPrimaryLease(): Promise<ClientLease | null> {
+    return this.primaryLease ? { ...this.primaryLease } : null;
+  }
+
+  async claimPrimaryLease(input: {
+    clientId: string;
+    hostname: string;
+    os: string;
+  }): Promise<ClientLease> {
+    const now = new Date().toISOString();
+    this.primaryLease = {
+      clientId: input.clientId,
+      hostname: input.hostname,
+      os: input.os,
+      claimedAt: now,
+      lastHeartbeatAt: now
+    };
+    return { ...this.primaryLease };
+  }
+
+  async heartbeatLease(clientId: string): Promise<{ ok: boolean; activeClientId: string | null }> {
+    if (!this.primaryLease || this.primaryLease.clientId !== clientId) {
+      return { ok: false, activeClientId: this.primaryLease?.clientId ?? null };
+    }
+    this.primaryLease.lastHeartbeatAt = new Date().toISOString();
+    return { ok: true, activeClientId: this.primaryLease.clientId };
+  }
+
+  async upsertSourceState(descriptor: SourceDescriptor): Promise<void> {
+    this.sources.set(descriptor.id, { ...descriptor });
+  }
+
+  async listSourceStates(): Promise<SourceDescriptor[]> {
+    return [...this.sources.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async upsertArticles(
+    articles: ArticleCandidate[]
+  ): Promise<{ inserted: number; revised: number; unchanged: number }> {
+    let inserted = 0;
+    let revised = 0;
+    let unchanged = 0;
+
+    for (const item of articles) {
+      const key = `${item.sourceAdapter}::${item.id}`;
+      const existing = this.articles.get(key);
+      if (!existing) {
+        this.articles.set(key, { ...item, isRevision: false, revision: 1 });
+        inserted += 1;
+      } else if (existing.contentHash !== item.contentHash) {
+        this.articles.set(key, {
+          ...item,
+          isRevision: true,
+          revision: existing.revision + 1
+        });
+        revised += 1;
+      } else {
+        unchanged += 1;
+      }
+    }
+
+    return { inserted, revised, unchanged };
+  }
+
+  async searchArticles(params: ArticleSearchParams): Promise<{ items: ArticleCandidate[]; total: number }> {
+    const queryLower = params.query?.trim().toLowerCase();
+    const filtered = [...this.articles.values()]
+      .filter((item) => {
+        if (params.sourceId && item.sourceId !== params.sourceId) {
+          return false;
+        }
+        if (params.since && item.ingestedAt < params.since) {
+          return false;
+        }
+        if (params.until && item.ingestedAt > params.until) {
+          return false;
+        }
+        if (queryLower) {
+          const hay = `${item.title} ${item.summary ?? ""} ${item.content ?? ""}`.toLowerCase();
+          if (!hay.includes(queryLower)) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .sort((a, b) => b.ingestedAt.localeCompare(a.ingestedAt));
+
+    const offset = params.offset ?? 0;
+    const limit = params.limit ?? 50;
+    return {
+      items: filtered.slice(offset, offset + limit),
+      total: filtered.length
+    };
+  }
+
+  async getArticle(sourceAdapter: string, externalId: string): Promise<ArticleCandidate | null> {
+    const hit = this.articles.get(`${sourceAdapter}::${externalId}`);
+    return hit ? { ...hit } : null;
+  }
+
+  async saveEditionManifest(manifest: EditionManifest): Promise<EditionRecord> {
+    const existing = this.editions.get(manifest.editionId);
+    const now = new Date().toISOString();
+    const record: EditionRecord = existing
+      ? {
+          ...existing,
+          manifest: { ...manifest },
+          updatedAt: now
+        }
+      : {
+          editionId: manifest.editionId,
+          manifest: { ...manifest },
+          draftRevision: 0,
+          draftSha256: null,
+          preferenceRevision: null,
+          archiveStatus: "pending",
+          deliveryStatus: "pending",
+          deliveryMode: "full",
+          finalizedAt: null,
+          publishedAt: null,
+          updatedAt: now
+        };
+    this.editions.set(manifest.editionId, record);
+    return { ...record };
+  }
+
+  async getEdition(editionId: EditionId): Promise<EditionRecord | null> {
+    const hit = this.editions.get(editionId);
+    return hit ? { ...hit } : null;
+  }
+
+  async listEditions(limit = 30): Promise<EditionRecord[]> {
+    return [...this.editions.values()]
+      .sort((a, b) => b.editionId.localeCompare(a.editionId))
+      .slice(0, limit);
+  }
+
+  async updateEditionState(
+    editionId: EditionId,
+    patch: EditionStateUpdate
+  ): Promise<EditionRecord | null> {
+    const existing = this.editions.get(editionId);
+    if (!existing) {
+      return null;
+    }
+    const updated: EditionRecord = {
+      ...existing,
+      draftRevision: patch.draftRevision ?? existing.draftRevision,
+      draftSha256: patch.draftSha256 ?? existing.draftSha256,
+      preferenceRevision: patch.preferenceRevision ?? existing.preferenceRevision,
+      archiveStatus: patch.archiveStatus ?? existing.archiveStatus,
+      deliveryStatus: patch.deliveryStatus ?? existing.deliveryStatus,
+      deliveryMode: patch.deliveryMode ?? existing.deliveryMode,
+      finalizedAt: patch.finalizedAt ?? existing.finalizedAt,
+      publishedAt: patch.publishedAt ?? existing.publishedAt,
+      updatedAt: new Date().toISOString()
+    };
+    this.editions.set(editionId, updated);
+    return { ...updated };
+  }
+
+  async saveRankingSnapshot(snapshot: RankingBoardSnapshot): Promise<void> {
+    this.rankings.set(`${snapshot.editionId}::${snapshot.boardId}`, { ...snapshot });
+  }
+
+  async getRankingSnapshots(params: {
+    editionId?: EditionId;
+    boardId?: string;
+    limit?: number;
+  }): Promise<RankingBoardSnapshot[]> {
+    const results = [...this.rankings.values()]
+      .filter((s) => {
+        if (params.editionId && s.editionId !== params.editionId) {
+          return false;
+        }
+        if (params.boardId && s.boardId !== params.boardId) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
+    return results.slice(0, params.limit ?? 50);
+  }
+
+  async saveBrief(brief: BriefDocument): Promise<{ record: BriefRecord; created: boolean }> {
+    const exactKey = `${brief.source}::${brief.channel}::${brief.issueId}::${brief.revision}`;
+    const existing = this.briefs.get(exactKey);
+    if (existing) {
+      if (existing.contentHash === brief.contentHash) {
+        return { record: { ...existing }, created: false };
+      }
+      // Same issue updated with different content -> create next revision
+      const nextRev = brief.revision + 1;
+      const nextKey = `${brief.source}::${brief.channel}::${brief.issueId}::${nextRev}`;
+      const record: BriefRecord = { ...brief, revision: nextRev, syncedAt: null };
+      this.briefs.set(nextKey, record);
+      return { record: { ...record }, created: true };
+    }
+    const record: BriefRecord = { ...brief, syncedAt: null };
+    this.briefs.set(exactKey, record);
+    return { record: { ...record }, created: true };
+  }
+
+  async listBriefs(params: {
+    source?: string;
+    channel?: string;
+    unsyncedOnly?: boolean;
+    limit?: number;
+  }): Promise<BriefRecord[]> {
+    return [...this.briefs.values()]
+      .filter((b) => {
+        if (params.source && b.source !== params.source) return false;
+        if (params.channel && b.channel !== params.channel) return false;
+        if (params.unsyncedOnly && b.syncedAt !== null) return false;
+        return true;
+      })
+      .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt))
+      .slice(0, params.limit ?? 50);
+  }
+
+  async markBriefSynced(
+    source: string,
+    channel: string,
+    issueId: string,
+    revision: number
+  ): Promise<boolean> {
+    const key = `${source}::${channel}::${issueId}::${revision}`;
+    const existing = this.briefs.get(key);
+    if (!existing) return false;
+    existing.syncedAt = new Date().toISOString();
+    return true;
+  }
+}

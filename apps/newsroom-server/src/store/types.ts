@@ -1,0 +1,89 @@
+import type {
+  ArchiveStatus,
+  ArticleCandidate,
+  BriefDocument,
+  ClientLease,
+  DeliveryMode,
+  DeliveryStatus,
+  EditionId,
+  EditionManifest,
+  RankingBoardSnapshot,
+  SourceDescriptor
+} from "@orca-newsroom/contracts";
+
+export interface EditionRecord {
+  editionId: EditionId;
+  manifest: EditionManifest;
+  draftRevision: number;
+  draftSha256: string | null;
+  preferenceRevision: string | null;
+  archiveStatus: ArchiveStatus;
+  deliveryStatus: DeliveryStatus;
+  deliveryMode: DeliveryMode;
+  finalizedAt: string | null;
+  publishedAt: string | null;
+  updatedAt: string;
+}
+
+export interface UpsertArticleResult {
+  article: ArticleCandidate;
+  created: boolean;
+  revised: boolean;
+}
+
+export interface BriefRecord extends BriefDocument {
+  syncedAt: string | null;
+}
+
+export interface ArticleSearchParams {
+  query?: string;
+  sourceId?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface EditionStateUpdate {
+  draftRevision?: number;
+  draftSha256?: string;
+  preferenceRevision?: string;
+  archiveStatus?: ArchiveStatus;
+  deliveryStatus?: DeliveryStatus;
+  deliveryMode?: DeliveryMode;
+  finalizedAt?: string;
+  publishedAt?: string;
+}
+
+export interface LedgerStore {
+  close(): Promise<void>;
+
+  // Single-active primary client lease
+  getPrimaryLease(): Promise<ClientLease | null>;
+  claimPrimaryLease(input: { clientId: string; hostname: string; os: string }): Promise<ClientLease>;
+  heartbeatLease(clientId: string): Promise<{ ok: boolean; activeClientId: string | null }>;
+
+  // Sources
+  upsertSourceState(descriptor: SourceDescriptor & { cursor?: string | null }): Promise<void>;
+  listSourceStates(): Promise<SourceDescriptor[]>;
+
+  // Articles
+  upsertArticles(articles: ArticleCandidate[]): Promise<{ inserted: number; revised: number; unchanged: number }>;
+  searchArticles(params: ArticleSearchParams): Promise<{ items: ArticleCandidate[]; total: number }>;
+  getArticle(sourceAdapter: string, externalId: string): Promise<ArticleCandidate | null>;
+
+  // Editions
+  saveEditionManifest(manifest: EditionManifest): Promise<EditionRecord>;
+  getEdition(editionId: EditionId): Promise<EditionRecord | null>;
+  listEditions(limit?: number): Promise<EditionRecord[]>;
+  updateEditionState(editionId: EditionId, patch: EditionStateUpdate): Promise<EditionRecord | null>;
+
+  // Rankings
+  saveRankingSnapshot(snapshot: RankingBoardSnapshot): Promise<void>;
+  getRankingSnapshots(params: { editionId?: EditionId; boardId?: string; limit?: number }): Promise<RankingBoardSnapshot[]>;
+
+  // Briefs
+  saveBrief(brief: BriefDocument): Promise<{ record: BriefRecord; created: boolean }>;
+  listBriefs(params: { source?: string; channel?: string; unsyncedOnly?: boolean; limit?: number }): Promise<BriefRecord[]>;
+  markBriefSynced(source: string, channel: string, issueId: string, revision: number): Promise<boolean>;
+}

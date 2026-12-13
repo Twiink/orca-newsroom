@@ -1,17 +1,49 @@
-import type { ClientLease, EditionId, EditionManifest } from "@orca-newsroom/contracts";
+import type {
+  ArchiveStatus,
+  ArticleCandidate,
+  BriefDocument,
+  ClientLease,
+  DeliveryMode,
+  DeliveryStatus,
+  EditionId,
+  EditionManifest,
+  RankingBoardSnapshot,
+  SourceDescriptor
+} from "@orca-newsroom/contracts";
 
 export interface NewsroomClientOptions {
   baseUrl: string;
   token?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface ServerEditionRecord {
+  editionId: EditionId;
+  manifest: EditionManifest;
+  draftRevision: number;
+  draftSha256: string | null;
+  preferenceRevision: string | null;
+  archiveStatus: ArchiveStatus;
+  deliveryStatus: DeliveryStatus;
+  deliveryMode: DeliveryMode;
+  finalizedAt: string | null;
+  publishedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ServerBriefRecord extends BriefDocument {
+  syncedAt: string | null;
 }
 
 export class NewsroomServerClient {
   private readonly baseUrl: string;
   private readonly token?: string;
+  private readonly fetchImpl: typeof fetch;
 
   constructor(options: NewsroomClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.token = options.token;
+    this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
   private headers(): Record<string, string> {
@@ -24,37 +56,134 @@ export class NewsroomServerClient {
     return h;
   }
 
-  async healthCheck(): Promise<{ ok: boolean; service: string; version: string }> {
-    const res = await fetch(`${this.baseUrl}/healthz`, {
-      method: "GET",
-      headers: this.headers()
-    });
-    if (!res.ok) {
-      throw new Error(`Health check failed with status ${res.status}`);
-    }
-    return (await res.json()) as { ok: boolean; service: string; version: string };
-  }
-
-  async getEditionManifest(editionId: EditionId): Promise<EditionManifest> {
-    const res = await fetch(`${this.baseUrl}/api/v1/editions/${encodeURIComponent(editionId)}`, {
-      method: "GET",
-      headers: this.headers()
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch edition ${editionId}: HTTP ${res.status}`);
-    }
-    return (await res.json()) as EditionManifest;
-  }
-
-  async claimPrimaryLease(lease: Omit<ClientLease, "claimedAt" | "lastHeartbeatAt">): Promise<ClientLease> {
-    const res = await fetch(`${this.baseUrl}/api/v1/leases/claim`, {
-      method: "POST",
+  private async request<T>(method: string, pathAndQuery: string, body?: unknown): Promise<T> {
+    const res = await this.fetchImpl(`${this.baseUrl}${pathAndQuery}`, {
+      method,
       headers: this.headers(),
-      body: JSON.stringify(lease)
+      body: body !== undefined ? JSON.stringify(body) : undefined
     });
     if (!res.ok) {
-      throw new Error(`Failed to claim primary lease: HTTP ${res.status}`);
+      const text = await res.text().catch(() => "");
+      throw new Error(`${method} ${pathAndQuery} failed with HTTP ${res.status}: ${text}`);
     }
-    return (await res.json()) as ClientLease;
+    return (await res.json()) as T;
+  }
+
+  async healthCheck(): Promise<{ ok: boolean; service: string; version: string }> {
+    return await this.request("GET", "/healthz");
+  }
+
+  async listSources(): Promise<{ sources: SourceDescriptor[]; count: number }> {
+    return await this.request("GET", "/api/v1/sources");
+  }
+
+  async searchArticles(params: {
+    q?: string;
+    sourceId?: string;
+    since?: string;
+    until?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<{ items: ArticleCandidate[]; total: number }> {
+    const query = new URLSearchParams();
+    if (params.q) query.set("q", params.q);
+    if (params.sourceId) query.set("sourceId", params.sourceId);
+    if (params.since) query.set("since", params.since);
+    if (params.until) query.set("until", params.until);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.offset !== undefined) query.set("offset", String(params.offset));
+    const qs = query.toString();
+    return await this.request("GET", `/api/v1/articles${qs ? `?${qs}` : ""}`);
+  }
+
+  async getArticle(adapter: string, externalId: string): Promise<{ article: ArticleCandidate }> {
+    return await this.request(
+      "GET",
+      `/api/v1/articles/${encodeURIComponent(adapter)}/${encodeURIComponent(externalId)}`
+    );
+  }
+
+  async getEdition(editionId: EditionId): Promise<ServerEditionRecord> {
+    return await this.request("GET", `/api/v1/editions/${encodeURIComponent(editionId)}`);
+  }
+
+  async listEditions(limit = 30): Promise<{ editions: ServerEditionRecord[]; count: number }> {
+    return await this.request("GET", `/api/v1/editions?limit=${limit}`);
+  }
+
+  async freezeEdition(input: {
+    editionId: EditionId;
+    timezone?: string;
+    windowStart: string;
+    windowEnd: string;
+  }): Promise<ServerEditionRecord> {
+    return await this.request("POST", "/api/v1/editions/freeze", input);
+  }
+
+  async updateEditionState(
+    editionId: EditionId,
+    patch: Partial<{
+      draftRevision: number;
+      draftSha256: string;
+      preferenceRevision: string;
+      archiveStatus: ArchiveStatus;
+      deliveryStatus: DeliveryStatus;
+      deliveryMode: DeliveryMode;
+      finalizedAt: string;
+      publishedAt: string;
+    }>
+  ): Promise<ServerEditionRecord> {
+    return await this.request("PATCH", `/api/v1/editions/${encodeURIComponent(editionId)}/state`, patch);
+  }
+
+  async getRankings(params: {
+    editionId?: EditionId;
+    boardId?: string;
+    limit?: number;
+  } = {}): Promise<{ snapshots: RankingBoardSnapshot[]; count: number }> {
+    const query = new URLSearchParams();
+    if (params.editionId) query.set("editionId", params.editionId);
+    if (params.boardId) query.set("boardId", params.boardId);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return await this.request("GET", `/api/v1/rankings${qs ? `?${qs}` : ""}`);
+  }
+
+  async listBriefs(params: {
+    source?: string;
+    channel?: string;
+    unsyncedOnly?: boolean;
+    limit?: number;
+  } = {}): Promise<{ briefs: ServerBriefRecord[]; count: number }> {
+    const query = new URLSearchParams();
+    if (params.source) query.set("source", params.source);
+    if (params.channel) query.set("channel", params.channel);
+    if (params.unsyncedOnly) query.set("unsyncedOnly", "true");
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return await this.request("GET", `/api/v1/briefs${qs ? `?${qs}` : ""}`);
+  }
+
+  async ackBriefSync(input: {
+    source: string;
+    channel: string;
+    issueId: string;
+    revision: number;
+  }): Promise<{ ok: boolean }> {
+    return await this.request("POST", "/api/v1/briefs/ack-sync", input);
+  }
+
+  async getPrimaryLease(): Promise<{ lease: ClientLease | null }> {
+    return await this.request("GET", "/api/v1/leases/primary");
+  }
+
+  async claimPrimaryLease(
+    lease: Omit<ClientLease, "claimedAt" | "lastHeartbeatAt">
+  ): Promise<ClientLease> {
+    return await this.request("POST", "/api/v1/leases/claim", lease);
+  }
+
+  async heartbeatLease(clientId: string): Promise<{ ok: boolean; activeClientId: string | null }> {
+    return await this.request("POST", "/api/v1/leases/heartbeat", { clientId });
   }
 }

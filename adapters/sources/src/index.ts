@@ -1,5 +1,12 @@
 import type { SourceAdapter, SourceDescriptor } from "@orca-newsroom/contracts";
 
+export * from "./miniflux.js";
+export * from "./hacker-news.js";
+export * from "./newsnow.js";
+export * from "./dailyhot.js";
+export * from "./follow-builders.js";
+export * from "./aihot.js";
+
 export class SourceRegistry {
   private readonly adapters = new Map<string, SourceAdapter>();
 
@@ -9,6 +16,10 @@ export class SourceRegistry {
 
   get(id: string): SourceAdapter | undefined {
     return this.adapters.get(id);
+  }
+
+  list(): SourceAdapter[] {
+    return [...this.adapters.values()];
   }
 
   listIds(): string[] {

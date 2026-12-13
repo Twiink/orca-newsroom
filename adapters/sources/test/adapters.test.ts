@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+import {
+  AihotSourceAdapter,
+  DailyHotSourceAdapter,
+  FollowBuildersSourceAdapter,
+  HackerNewsSourceAdapter,
+  MinifluxSourceAdapter,
+  NewsNowSourceAdapter
+} from "../src/index.js";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" }
+  });
+}
+
+describe("MinifluxSourceAdapter", () => {
+  it("strips sensitive credentials from feed descriptors and fetches incremental entries", async () => {
+    const adapter = new MinifluxSourceAdapter({
+      baseUrl: "https://miniflux.example.org",
+      apiKey: "secret-key",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/v1/feeds")) {
+          return jsonResponse([
+            {
+              id: 10,
+              title: "Engineering Blog",
+              checked_at: "2026-12-13T08:00:00Z",
+              disabled: false,
+              cookie: "session=super-secret",
+              username: "admin",
+              password: "secret-password"
+            }
+          ]);
+        }
+        if (url.includes("/v1/entries")) {
+          expect(url).toContain("after_entry_id=99");
+          return jsonResponse({
+            total: 1,
+            entries: [
+              {
+                id: 100,
+                feed_id: 10,
+                title: "Node.js 24 Performance",
+                url: "https://example.org/post?utm_source=rss&id=1",
+                author: "Alice",
+                published_at: "2026-12-13T07:30:00Z",
+                content: "<p>Detailed benchmark notes.</p>"
+              }
+            ]
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }
+    });
+
+    const feeds = await adapter.describe();
+    expect(feeds).toHaveLength(1);
+    expect(JSON.stringify(feeds)).not.toContain("super-secret");
+    expect(JSON.stringify(feeds)).not.toContain("secret-password");
+
+    const { items, nextCursor } = await adapter.fetchArticles({ cursor: "99" });
+    expect(nextCursor).toBe("100");
+    expect(items[0]?.canonicalUrl).toBe("https://example.org/post?id=1");
+    expect(items[0]?.contentHash).toHaveLength(64);
+  });
+});
+
+describe("HackerNewsSourceAdapter", () => {
+  it("preserves exact rank order and keeps placeholder when an item fails", async () => {
+    const adapter = new HackerNewsSourceAdapter({
+      maxItems: 2,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/v0/topstories.json")) {
+          return jsonResponse([101, 102, 103]);
+        }
+        if (url.endsWith("/v0/item/101.json")) {
+          return jsonResponse({
+            id: 101,
+            title: "Show HN: Orca Newsroom",
+            url: "https://example.org/orca-newsroom",
+            score: 420,
+            descendants: 88,
+            by: "builder"
+          });
+        }
+        return new Response("upstream error", { status: 502 });
+      }
+    });
+
+    const snap = await adapter.fetchRanking({
+      boardId: "hn-top",
+      editionId: "2026-12-13-AM"
+    });
+    expect(snap.status).toBe("ok");
+    expect(snap.upstreamLimit).toBe(3);
+    expect(snap.items).toHaveLength(2);
+    expect(snap.items[0]).toMatchObject({ rank: 1, itemId: "101", metricValue: 420 });
+    expect(snap.items[1]).toMatchObject({ rank: 2, itemId: "102" });
+    expect(snap.items[1]?.extra?.["detailMissing"]).toBe(true);
+  });
+});
+
+describe("NewsNow & DailyHot adapters", () => {
+  it("records cache flag and upstreamLimit=30 for NewsNow", async () => {
+    const adapter = new NewsNowSourceAdapter({
+      baseUrl: "http://newsnow.local",
+      boards: [
+        {
+          boardId: "github-trending-today",
+          boardName: "GitHub Trending",
+          platform: "github",
+          boardKind: "trending",
+          period: "daily"
+        }
+      ],
+      fetchImpl: async () =>
+        jsonResponse({
+          status: "cache",
+          updatedTime: 1797122700000,
+          items: [{ id: "demo/NovaKit", title: "NovaKit", url: "https://github.com/demo/NovaKit" }]
+        })
+    });
+
+    const snap = await adapter.fetchRanking({
+      boardId: "github-trending-today",
+      editionId: "2026-12-13-AM"
+    });
+    expect(snap.status).toBe("ok");
+    expect(snap.isCached).toBe(true);
+    expect(snap.upstreamLimit).toBe(30);
+    expect(snap.items[0]?.itemId).toBe("demo/NovaKit");
+  });
+
+  it("handles DailyHotApi failure gracefully without throwing", async () => {
+    const adapter = new DailyHotSourceAdapter({
+      baseUrl: "http://dailyhot.local",
+      boards: [
+        {
+          boardId: "juejin",
+          boardName: "稀土掘金",
+          platform: "juejin",
+          boardKind: "hot",
+          period: "realtime"
+        }
+      ],
+      fetchImpl: async () => new Response("gateway timeout", { status: 504 })
+    });
+
+    const snap = await adapter.fetchRanking({
+      boardId: "juejin",
+      editionId: "2026-12-13-AM"
+    });
+    expect(snap.status).toBe("failed");
+    expect(snap.errorReason).toContain("504");
+  });
+});
+
+describe("FollowBuilders & AIHOT adapters", () => {
+  it("deduplicates Follow Builders entries by id and normalized URL", async () => {
+    const adapter = new FollowBuildersSourceAdapter({
+      fetchImpl: async () =>
+        jsonResponse({
+          items: [
+            { id: "tw1", author: "DevA", text: "First post", url: "https://x.com/a/status/1?utm_source=x" },
+            { id: "tw1", author: "DevA", text: "Duplicate id", url: "https://x.com/a/status/1" }
+          ]
+        })
+    });
+    const { items } = await adapter.fetchArticles();
+    expect(items).toHaveLength(1);
+    expect(items[0]?.canonicalUrl).toBe("https://x.com/a/status/1");
+  });
+
+  it("sends compression headers and enforces hourly rate budget for AIHOT", async () => {
+    let seenEncoding = "";
+    const adapter = new AihotSourceAdapter({
+      maxRequestsPerHour: 1,
+      fetchImpl: async (_url, init) => {
+        const headers = init?.headers as Record<string, string>;
+        seenEncoding = headers["Accept-Encoding"] ?? "";
+        return new Response(
+          `<?xml version="1.0"?><rss><channel><item><title><![CDATA[AIHOT 日报]]></title><link>https://aihot.news/daily/2026-12-13</link><pubDate>Sun, 13 Dec 2026 00:00:00 GMT</pubDate><description><![CDATA[PineCoder 发布预告]]></description></item></channel></rss>`,
+          { status: 200 }
+        );
+      }
+    });
+
+    const briefs = await adapter.fetchBriefs();
+    expect(seenEncoding).toContain("gzip");
+    expect(briefs).toHaveLength(1);
+    expect(briefs[0]?.issueId).toBe("aihot-20261213");
+
+    await expect(adapter.fetchBriefs()).rejects.toThrow(/hourly rate budget reached/);
+  });
+});

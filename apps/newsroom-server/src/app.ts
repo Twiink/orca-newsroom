@@ -1,16 +1,113 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import { z } from "zod";
 import { SourceRegistry } from "@orca-newsroom/adapter-sources";
+import type { EditionId, EditionManifest } from "@orca-newsroom/contracts";
+import { compareRankingSnapshots, parseEditionId, sha256Hex } from "@orca-newsroom/core";
+import { createAuthGuard, type AuthTokensConfig } from "./auth.js";
+import { InMemoryLedgerStore, type LedgerStore } from "./store/index.js";
 
 export interface BuildServerOptions {
   logger?: boolean;
   sourceRegistry?: SourceRegistry;
+  store?: LedgerStore;
+  auth?: AuthTokensConfig;
+  idailyWebhookEnabled?: boolean;
 }
+
+const EDITION_ID_SCHEMA = z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/);
+
+const LeaseClaimSchema = z.object({
+  clientId: z.string().min(1).max(128),
+  hostname: z.string().min(1).max(255),
+  os: z.string().min(1).max(64)
+});
+
+const LeaseHeartbeatSchema = z.object({
+  clientId: z.string().min(1).max(128)
+});
+
+const ArticleInputSchema = z.object({
+  id: z.string().min(1),
+  sourceId: z.string().min(1),
+  sourceAdapter: z.string().min(1),
+  title: z.string().min(1),
+  canonicalUrl: z.string().url(),
+  author: z.string().optional(),
+  publishedAt: z.string().nullable().optional(),
+  ingestedAt: z.string(),
+  contentHash: z.string().min(8),
+  readability: z.enum([
+    "full_text",
+    "summary_only",
+    "title_only",
+    "cached_only",
+    "access_restricted"
+  ]),
+  summary: z.string().optional(),
+  content: z.string().optional(),
+  topics: z.array(z.string()).optional(),
+  entities: z.array(z.string()).optional()
+});
+
+const FreezeEditionSchema = z.object({
+  editionId: EDITION_ID_SCHEMA,
+  timezone: z.string().default("Asia/Shanghai"),
+  windowStart: z.string(),
+  windowEnd: z.string()
+});
+
+const UpdateEditionStateSchema = z.object({
+  draftRevision: z.number().int().min(0).optional(),
+  draftSha256: z.string().min(16).optional(),
+  preferenceRevision: z.string().optional(),
+  archiveStatus: z.enum(["pending", "archived", "failed"]).optional(),
+  deliveryStatus: z.enum(["pending", "delivered", "partial", "failed", "unknown"]).optional(),
+  deliveryMode: z.enum(["full", "summary", "preview"]).optional(),
+  finalizedAt: z.string().optional(),
+  publishedAt: z.string().optional()
+});
+
+const CaptureRankingSchema = z.object({
+  adapterId: z.string().min(1),
+  boardId: z.string().min(1),
+  editionId: EDITION_ID_SCHEMA
+});
+
+const SaveBriefSchema = z.object({
+  source: z.string().min(1),
+  channel: z.string().min(1),
+  issueId: z.string().min(1),
+  revision: z.number().int().min(1).default(1),
+  title: z.string().min(1),
+  publishedAt: z.string().nullable().optional(),
+  receivedAt: z.string().optional(),
+  rawMarkdown: z.string().min(1),
+  tags: z.array(z.string()).default([])
+});
+
+const AckBriefSyncSchema = z.object({
+  source: z.string().min(1),
+  channel: z.string().min(1),
+  issueId: z.string().min(1),
+  revision: z.number().int().min(1)
+});
+
+const IdailyWebhookSchema = z.object({
+  title: z.string().min(1),
+  content: z.string().min(1),
+  channel: z.string().default("待识别"),
+  issueId: z.string().optional(),
+  publishedAt: z.string().optional()
+});
 
 export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   const app = Fastify({
     logger: options.logger ?? false
   });
   const registry = options.sourceRegistry ?? new SourceRegistry();
+  const store = options.store ?? new InMemoryLedgerStore();
+  const requireScope = createAuthGuard(options.auth ?? {});
+  const idailyEnabled = options.idailyWebhookEnabled ?? false;
 
   app.get("/healthz", async () => ({
     ok: true,
@@ -18,12 +115,319 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
     version: "0.1.0"
   }));
 
-  app.get("/api/v1/sources", async () => {
-    const sources = await registry.describeAll();
-    return {
-      sources,
-      count: sources.length
+  // --- Read-only APIs ---
+
+  app.get("/api/v1/sources", { preHandler: requireScope("read") }, async () => {
+    const [registered, persisted] = await Promise.all([
+      registry.describeAll(),
+      store.listSourceStates()
+    ]);
+    const merged = new Map(persisted.map((s) => [s.id, s]));
+    for (const s of registered) {
+      if (!merged.has(s.id)) {
+        merged.set(s.id, s);
+      }
+    }
+    const sources = [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+    return { sources, count: sources.length };
+  });
+
+  app.get("/api/v1/leases/primary", { preHandler: requireScope("read") }, async () => {
+    const lease = await store.getPrimaryLease();
+    return { lease };
+  });
+
+  app.get("/api/v1/articles", { preHandler: requireScope("read") }, async (request) => {
+    const q = request.query as Record<string, string | undefined>;
+    const limit = q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 200) : 50;
+    const offset = q["offset"] ? Math.max(Number(q["offset"]), 0) : 0;
+    return await store.searchArticles({
+      query: q["q"],
+      sourceId: q["sourceId"],
+      since: q["since"],
+      until: q["until"],
+      limit,
+      offset
+    });
+  });
+
+  app.get("/api/v1/articles/:adapter/:externalId", { preHandler: requireScope("read") }, async (request, reply) => {
+    const params = request.params as { adapter: string; externalId: string };
+    const article = await store.getArticle(params.adapter, params.externalId);
+    if (!article) {
+      return reply.code(404).send({ error: "not_found", message: "Article not found" });
+    }
+    return { article };
+  });
+
+  app.get("/api/v1/editions", { preHandler: requireScope("read") }, async (request) => {
+    const q = request.query as Record<string, string | undefined>;
+    const limit = q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 100) : 30;
+    const editions = await store.listEditions(limit);
+    return { editions, count: editions.length };
+  });
+
+  app.get("/api/v1/editions/:editionId", { preHandler: requireScope("read") }, async (request, reply) => {
+    const { editionId } = request.params as { editionId: string };
+    const parsedId = EDITION_ID_SCHEMA.safeParse(editionId);
+    if (!parsedId.success) {
+      return reply.code(400).send({ error: "invalid_edition_id", message: "Expected YYYY-MM-DD-AM|PM" });
+    }
+    const record = await store.getEdition(parsedId.data as EditionId);
+    if (!record) {
+      return reply.code(404).send({ error: "not_found", message: `Edition ${editionId} not found` });
+    }
+    return record;
+  });
+
+  app.get("/api/v1/rankings", { preHandler: requireScope("read") }, async (request) => {
+    const q = request.query as Record<string, string | undefined>;
+    const editionId =
+      q["editionId"] && EDITION_ID_SCHEMA.safeParse(q["editionId"]).success
+        ? (q["editionId"] as EditionId)
+        : undefined;
+    const snapshots = await store.getRankingSnapshots({
+      editionId,
+      boardId: q["boardId"],
+      limit: q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 100) : 50
+    });
+    return { snapshots, count: snapshots.length };
+  });
+
+  app.get("/api/v1/rankings/compare", { preHandler: requireScope("read") }, async (request, reply) => {
+    const q = request.query as Record<string, string | undefined>;
+    const prevId = EDITION_ID_SCHEMA.safeParse(q["previousEditionId"]);
+    const currId = EDITION_ID_SCHEMA.safeParse(q["currentEditionId"]);
+    const boardId = q["boardId"];
+    if (!prevId.success || !currId.success || !boardId) {
+      return reply.code(400).send({
+        error: "invalid_query",
+        message: "Required query params: previousEditionId, currentEditionId, boardId"
+      });
+    }
+
+    const [prevList, currList] = await Promise.all([
+      store.getRankingSnapshots({ editionId: prevId.data as EditionId, boardId, limit: 1 }),
+      store.getRankingSnapshots({ editionId: currId.data as EditionId, boardId, limit: 1 })
+    ]);
+
+    if (!prevList[0] || !currList[0]) {
+      return reply.code(404).send({
+        error: "snapshot_missing",
+        comparable: false,
+        message: "One or both ranking snapshots are missing"
+      });
+    }
+
+    return compareRankingSnapshots(prevList[0], currList[0]);
+  });
+
+  app.get("/api/v1/briefs", { preHandler: requireScope("read") }, async (request) => {
+    const q = request.query as Record<string, string | undefined>;
+    const briefs = await store.listBriefs({
+      source: q["source"],
+      channel: q["channel"],
+      unsyncedOnly: q["unsyncedOnly"] === "true",
+      limit: q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 100) : 50
+    });
+    return { briefs, count: briefs.length };
+  });
+
+  // --- Sync & Ledger Mutation APIs ---
+
+  app.post("/api/v1/leases/claim", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = LeaseClaimSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const lease = await store.claimPrimaryLease(parsed.data);
+    return reply.code(200).send(lease);
+  });
+
+  app.post("/api/v1/leases/heartbeat", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = LeaseHeartbeatSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const res = await store.heartbeatLease(parsed.data.clientId);
+    return reply.code(res.ok ? 200 : 409).send(res);
+  });
+
+  app.post("/api/v1/articles/ingest", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = z.object({ articles: z.array(ArticleInputSchema) }).safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const stats = await store.upsertArticles(parsed.data.articles);
+    return reply.code(200).send(stats);
+  });
+
+  app.post("/api/v1/editions/freeze", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = FreezeEditionSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const info = parseEditionId(parsed.data.editionId);
+    const [articlesRes, briefs, rankings, sources] = await Promise.all([
+      store.searchArticles({
+        since: parsed.data.windowStart,
+        until: parsed.data.windowEnd,
+        limit: 1
+      }),
+      store.listBriefs({ limit: 100 }),
+      store.getRankingSnapshots({ editionId: info.editionId, limit: 100 }),
+      store.listSourceStates()
+    ]);
+
+    const windowBriefIds = briefs
+      .filter((b) => b.receivedAt >= parsed.data.windowStart && b.receivedAt <= parsed.data.windowEnd)
+      .map((b) => b.issueId);
+
+    const missingSources = [
+      ...sources
+        .filter((s) => s.enabled && s.lastError)
+        .map((s) => ({
+          sourceId: s.id,
+          reason: s.lastError!,
+          lastSuccessAt: s.lastSuccessAt ?? null
+        })),
+      ...rankings
+        .filter((r) => r.status === "failed")
+        .map((r) => ({
+          sourceId: `${r.adapter}:${r.boardId}`,
+          reason: r.errorReason ?? "ranking_capture_failed",
+          lastSuccessAt: r.lastSuccessAt ?? null
+        }))
+    ];
+
+    const manifest: EditionManifest = {
+      editionId: info.editionId,
+      date: info.date,
+      edition: info.edition,
+      timezone: parsed.data.timezone,
+      windowStart: parsed.data.windowStart,
+      windowEnd: parsed.data.windowEnd,
+      sourceCount: sources.filter((s) => s.enabled && !s.lastError).length,
+      candidateCount: articlesRes.total,
+      briefIssueIds: windowBriefIds,
+      rankingSnapshotId: rankings.length > 0 ? `ranking-${info.editionId.toLowerCase()}` : undefined,
+      missingSources,
+      createdAt: new Date().toISOString()
     };
+
+    const record = await store.saveEditionManifest(manifest);
+    return reply.code(200).send(record);
+  });
+
+  app.patch(
+    "/api/v1/editions/:editionId/state",
+    { preHandler: requireScope("sync") },
+    async (request, reply) => {
+      const { editionId } = request.params as { editionId: string };
+      const parsedId = EDITION_ID_SCHEMA.safeParse(editionId);
+      if (!parsedId.success) {
+        return reply.code(400).send({ error: "invalid_edition_id" });
+      }
+      const parsedBody = UpdateEditionStateSchema.safeParse(request.body);
+      if (!parsedBody.success) {
+        return reply.code(400).send({ error: "validation_error", issues: parsedBody.error.issues });
+      }
+      const updated = await store.updateEditionState(parsedId.data as EditionId, parsedBody.data);
+      if (!updated) {
+        return reply.code(404).send({ error: "not_found", message: `Edition ${editionId} not found` });
+      }
+      return updated;
+    }
+  );
+
+  app.post("/api/v1/rankings/capture", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = CaptureRankingSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const adapter = registry.get(parsed.data.adapterId);
+    if (!adapter || !adapter.fetchRanking) {
+      return reply.code(404).send({
+        error: "adapter_not_found",
+        message: `Ranking adapter "${parsed.data.adapterId}" is not registered`
+      });
+    }
+    const snapshot = await adapter.fetchRanking({
+      boardId: parsed.data.boardId,
+      editionId: parsed.data.editionId as EditionId
+    });
+    await store.saveRankingSnapshot(snapshot);
+    return reply.code(200).send(snapshot);
+  });
+
+  app.post("/api/v1/briefs", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = SaveBriefSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const receivedAt = parsed.data.receivedAt ?? new Date().toISOString();
+    const res = await store.saveBrief({
+      source: parsed.data.source,
+      channel: parsed.data.channel,
+      issueId: parsed.data.issueId,
+      revision: parsed.data.revision,
+      title: parsed.data.title,
+      publishedAt: parsed.data.publishedAt ?? null,
+      receivedAt,
+      contentHash: sha256Hex(parsed.data.rawMarkdown),
+      rawMarkdown: parsed.data.rawMarkdown,
+      tags: parsed.data.tags
+    });
+    return reply.code(res.created ? 201 : 200).send(res);
+  });
+
+  app.post("/api/v1/briefs/ack-sync", { preHandler: requireScope("sync") }, async (request, reply) => {
+    const parsed = AckBriefSyncSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const ok = await store.markBriefSynced(
+      parsed.data.source,
+      parsed.data.channel,
+      parsed.data.issueId,
+      parsed.data.revision
+    );
+    if (!ok) {
+      return reply.code(404).send({ error: "not_found", message: "Brief revision not found" });
+    }
+    return { ok: true };
+  });
+
+  // --- Optional isolated Webhook Receiver (iDaily) ---
+
+  app.post("/api/v1/webhooks/idaily", { preHandler: requireScope("webhook") }, async (request, reply) => {
+    if (!idailyEnabled) {
+      return reply.code(404).send({ error: "adapter_disabled", message: "iDaily webhook is disabled" });
+    }
+    const parsed = IdailyWebhookSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
+    }
+    const receivedAt = new Date().toISOString();
+    const rawMarkdown = `# ${parsed.data.title}\n\n${parsed.data.content}\n`;
+    const contentHash = sha256Hex(rawMarkdown);
+    const issueId =
+      parsed.data.issueId ??
+      `idaily-${parsed.data.channel}-${receivedAt.slice(0, 10).replace(/-/g, "")}-${contentHash.slice(0, 8)}`;
+
+    const res = await store.saveBrief({
+      source: "iDaily",
+      channel: parsed.data.channel,
+      issueId,
+      revision: 1,
+      title: parsed.data.title,
+      publishedAt: parsed.data.publishedAt ?? null,
+      receivedAt,
+      contentHash,
+      rawMarkdown,
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    return reply.code(200).send({ ok: true, created: res.created, issueId: res.record.issueId, revision: res.record.revision });
   });
 
   return app;
