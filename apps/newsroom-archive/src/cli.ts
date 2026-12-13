@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 import path from "node:path";
+import { OrcaChatChannel } from "@orca-newsroom/adapter-channels";
+import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId } from "@orca-newsroom/contracts";
+import { StagingQueue } from "@orca-newsroom/core";
+import { planOfflineBackfill } from "./backfill.js";
 import { buildOrcaBootstrapPlan, runOrcaBootstrap } from "./bootstrap.js";
 import { loadNewsroomConfig, resolveDefaultConfigPath } from "./config.js";
 import { runDoctor } from "./doctor.js";
+import { ProposalExecutor } from "./proposals.js";
 import { initWorkspace, syncWorkspace } from "./sync.js";
 
 const HELP_TEXT = `newsroom - Orca Newsroom (知讯) CLI
@@ -14,8 +19,13 @@ Usage:
 Commands:
   doctor                          检查本机运行环境、配置、Server、Orca CLI 与 Vault 同步状态
   init [--vault <dir>] [--claim]  初始化配置、专用 Obsidian 仓库骨架、本地 FTS 索引与单活租约
-  sync [--edition <id>] [--local] 同步 Server 原件、归档 Staging 定稿、重建 FTS 并执行 Git 同步
+  sync [--edition <id>] [--local] 同步 Server 原件、归档 Staging 定稿与事件、重建 FTS 并执行 Git 同步
   bootstrap-orca [--apply]        预览（默认 dry-run）或执行 Orca Bot 工具绑定与早晚报/快讯日程创建
+  proposals                       列出本地受保护队列中的待审个人指令提案
+  verify-proposals                通过 Orca 原始用户消息独立核验并执行合法提案（自动拦截注入指令）
+  approve <proposal_id>           人工批准并落盘指定提案（适用于非 Orca 通道或兜底确认）
+  reject <proposal_id>            驳回指定待审提案
+  backfill --plan                 查看离线积压期次的 B 方案补报计划
   check-breaking                  供 Orca --precheck 使用的快讯候选检查，无候选返回非 0
   version                         显示版本信息
   help                            显示帮助
@@ -91,8 +101,56 @@ async function main(argv: string[]): Promise<number> {
     return results.every((r) => r.ok) ? 0 : 1;
   }
 
+  if (cmd === "proposals") {
+    const config = await loadNewsroomConfig(configPath);
+    const staging = new StagingQueue(config.client.dataDir);
+    const list = await staging.listProposals();
+    process.stdout.write(JSON.stringify({ count: list.length, proposals: list }, null, 2) + "\n");
+    return 0;
+  }
+
+  if (cmd === "verify-proposals") {
+    const config = await loadNewsroomConfig(configPath);
+    const staging = new StagingQueue(config.client.dataDir);
+    const executor = new ProposalExecutor(config.vault.path, staging);
+    const channel = new OrcaChatChannel({
+      botName: config.channel.orca?.botName ?? config.general.projectName
+    });
+    const results = await executor.verifyAndExecutePending(channel);
+    process.stdout.write(JSON.stringify({ count: results.length, results }, null, 2) + "\n");
+    return 0;
+  }
+
+  if (cmd === "approve" || cmd === "reject") {
+    const proposalId = rest[0];
+    if (!proposalId || proposalId.startsWith("--")) {
+      process.stderr.write(`Usage: newsroom ${cmd} <proposal_id>\n`);
+      return 1;
+    }
+    const config = await loadNewsroomConfig(configPath);
+    const staging = new StagingQueue(config.client.dataDir);
+    const executor = new ProposalExecutor(config.vault.path, staging);
+    const out =
+      cmd === "approve"
+        ? await executor.approveManually(proposalId)
+        : await executor.rejectManually(proposalId);
+    process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+    return 0;
+  }
+
+  if (cmd === "backfill") {
+    const config = await loadNewsroomConfig(configPath);
+    const client = new NewsroomServerClient({
+      baseUrl: config.server.baseUrl,
+      token: process.env[config.server.readTokenEnv]
+    });
+    const { editions } = await client.listEditions(50);
+    const plan = planOfflineBackfill(editions);
+    process.stdout.write(JSON.stringify(plan, null, 2) + "\n");
+    return 0;
+  }
+
   if (cmd === "check-breaking") {
-    // Stage 3 接入 Server 高优先级候选白名单接口前默认返回非 0，防止 --precheck 误唤醒模型
     return 1;
   }
 

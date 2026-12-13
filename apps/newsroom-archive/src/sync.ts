@@ -7,6 +7,7 @@ import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId, NewsroomConfig, RankingBoardSnapshot } from "@orca-newsroom/contracts";
 import { StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
 import { loadNewsroomConfig, saveNewsroomConfig } from "./config.js";
+import { EventTimelineManager } from "./events.js";
 import { VaultArchiver } from "./vault.js";
 
 export interface InitWorkspaceOptions {
@@ -103,6 +104,7 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   await fs.mkdir(config.client.dataDir, { recursive: true, mode: 0o700 });
 
   const archiver = new VaultArchiver(config.vault.path);
+  const events = new EventTimelineManager(config.vault.path);
   const staging = new StagingQueue(config.client.dataDir);
   const syncToken = process.env[config.server.syncTokenEnv];
   const client =
@@ -151,10 +153,17 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
     }
   }
 
-  // 4. Archive validated staged drafts -> optionally update Server ledger
+  // 4. Archive validated staged drafts + update event timelines -> optionally update Server ledger
   const stagedDrafts = await staging.listStagedDrafts();
   for (const item of stagedDrafts) {
     const res = await archiver.archiveEditionDraft(item.draft);
+    for (const ev of item.draft.eventUpdates) {
+      await events.upsertEventProgress({
+        ...ev,
+        editionId: item.draft.editionId,
+        occurredAt: item.draft.finalizedAt
+      });
+    }
     archivedDrafts += 1;
     if (!options.skipRemote) {
       await client

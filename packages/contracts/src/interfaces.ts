@@ -73,6 +73,7 @@ export interface DeliveryChannel {
     segments: DeliverySegment[];
   }): Promise<DeliveryReceipt>;
   verifyLatestUserMessage?(params: {
+    expectedAction?: "collect" | "save_research" | "track_event" | "update_preference";
     expectedTarget: string;
     maxMessages?: number;
   }): Promise<{ verified: boolean; userMessageText?: string; reason?: string }>;

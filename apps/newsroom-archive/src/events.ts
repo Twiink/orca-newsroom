@@ -1,0 +1,272 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { EditionId, EventLifecycleState } from "@orca-newsroom/contracts";
+import {
+  normalizeNfc,
+  parseEditionId,
+  parseMarkdownNote,
+  resolveSafeVaultPath,
+  sanitizeFilenameSegment,
+  sha256Hex,
+  stringifyMarkdownNote
+} from "@orca-newsroom/core";
+
+export interface EventProgressInput {
+  eventId: string;
+  title: string;
+  primaryTopic: string;
+  state: EventLifecycleState;
+  summary: string;
+  evidenceUrls: string[];
+  editionId?: EditionId;
+  occurredAt?: string;
+}
+
+const TOPIC_TO_DIR: Record<string, string> = {
+  人工智能: "人工智能",
+  AI: "人工智能",
+  开发: "软件开发",
+  软件开发: "软件开发",
+  开源: "开源项目",
+  开源项目: "开源项目",
+  科技: "科技商业",
+  科技商业: "科技商业",
+  安全: "网络安全",
+  网络安全: "网络安全",
+  财经: "全球经济",
+  全球经济: "全球经济",
+  政务: "政策法规",
+  政策法规: "政策法规",
+  全球要闻: "全球要闻"
+};
+
+async function atomicWrite(targetPath: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  const tmp = `${targetPath}.${randomUUID()}.tmp`;
+  await fs.writeFile(tmp, content, "utf8");
+  await fs.rename(tmp, targetPath);
+}
+
+async function listMarkdownRecursive(rootDir: string, current = rootDir): Promise<string[]> {
+  let entries;
+  try {
+    entries = await fs.readdir(current, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of entries) {
+    const full = path.join(current, e.name);
+    if (e.isDirectory()) {
+      out.push(...(await listMarkdownRecursive(rootDir, full)));
+    } else if (e.isFile() && e.name.endsWith(".md")) {
+      out.push(normalizeNfc(path.relative(rootDir, full).split(path.sep).join("/")));
+    }
+  }
+  return out;
+}
+
+function extractUserNotesSection(body: string): string {
+  const match = body.match(/##\s+我的笔记\s*\r?\n([\s\S]*)$/);
+  return match?.[1] ? match[1].trim() : "（留给你补充个人观察）";
+}
+
+function extractTimelineBody(body: string): string {
+  const match = body.match(/##\s+事件时间线\s*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/);
+  return match?.[1] ? match[1].trim() : "";
+}
+
+export class EventTimelineManager {
+  constructor(private readonly vaultRoot: string) {}
+
+  private async findExistingEventPath(eventId: string): Promise<string | null> {
+    const eventsRoot = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
+    const relFiles = await listMarkdownRecursive(eventsRoot);
+    for (const rel of relFiles) {
+      const full = resolveSafeVaultPath(eventsRoot, rel);
+      const raw = await fs.readFile(full, "utf8");
+      const parsed = parseMarkdownNote(raw);
+      if (parsed.frontmatter["event_id"] === eventId) {
+        return `04-事件追踪/${rel}`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 按稳定 event_id 建立或追加事件时间线：
+   * - 同节点按证据+摘要指纹幂等去重；
+   * - 始终完整保留人工维护的 `## 我的笔记` 区域；
+   * - 同步刷新 `00-首页/事件总览.md`。
+   */
+  async upsertEventProgress(
+    input: EventProgressInput
+  ): Promise<{ relativePath: string; created: boolean; appended: boolean }> {
+    const existingRel = await this.findExistingEventPath(input.eventId);
+    const nowIso = input.occurredAt ?? new Date().toISOString();
+    const dateYmd = nowIso.slice(0, 10);
+    const timeHm = nowIso.slice(11, 16) || "00:00";
+
+    const nodeFingerprint = sha256Hex(
+      `${input.summary.trim()}|${[...input.evidenceUrls].sort().join(",")}`
+    ).slice(0, 10);
+
+    const evidenceLinks = input.evidenceUrls.map((u, idx) => `[证据 ${idx + 1}](${u})`).join(" · ");
+    let reportLink = "";
+    if (input.editionId) {
+      const parsedEd = parseEditionId(input.editionId);
+      const label = parsedEd.edition === "morning" ? "日报" : "晚报";
+      reportLink = `[[${parsedEd.date} ${label}#^${input.eventId}|当期报道]]`;
+    }
+    const metaLinks = [evidenceLinks, reportLink].filter(Boolean).join(" · ");
+    const nodeBlock = [
+      `### ${dateYmd} ${timeHm} · ${input.state}`,
+      "",
+      `${input.summary.trim()} <!-- node:${nodeFingerprint} -->`,
+      metaLinks
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    let relativePath: string;
+    let created = false;
+    let appended = true;
+
+    if (existingRel) {
+      relativePath = existingRel;
+      const fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);
+      const existingRaw = await fs.readFile(fullPath, "utf8");
+      const parsed = parseMarkdownNote(existingRaw);
+
+      const userNotes = extractUserNotesSection(parsed.body);
+      const existingTimeline = extractTimelineBody(parsed.body);
+      const alreadyHasNode = existingTimeline.includes(`<!-- node:${nodeFingerprint} -->`);
+      appended = !alreadyHasNode;
+
+      const mergedTimeline = alreadyHasNode
+        ? existingTimeline
+        : existingTimeline
+          ? `${existingTimeline}\n\n${nodeBlock}`
+          : nodeBlock;
+
+      const updatedFm: Record<string, unknown> = {
+        ...parsed.frontmatter,
+        kind: "event",
+        event_id: input.eventId,
+        last_update: dateYmd,
+        state: input.state,
+        primary_topic: parsed.frontmatter["primary_topic"] ?? input.primaryTopic
+      };
+
+      const body = [
+        `# ${input.title}`,
+        "",
+        "## 当前结论",
+        "",
+        input.summary.trim(),
+        "",
+        "## 事件时间线",
+        "",
+        mergedTimeline,
+        "",
+        "## 我的笔记",
+        "",
+        userNotes,
+        ""
+      ].join("\n");
+
+      await atomicWrite(fullPath, stringifyMarkdownNote(updatedFm, body));
+    } else {
+      created = true;
+      const dirName = TOPIC_TO_DIR[input.primaryTopic] ?? "全球要闻";
+      const fileName = `${dateYmd} ${sanitizeFilenameSegment(input.title, 80)}.md`;
+      relativePath = `04-事件追踪/${dirName}/${fileName}`;
+      const fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);
+
+      const fm: Record<string, unknown> = {
+        kind: "event",
+        event_id: input.eventId,
+        first_seen: dateYmd,
+        last_update: dateYmd,
+        state: input.state,
+        primary_topic: input.primaryTopic,
+        tags: ["资料/事件追踪", `主题/${input.primaryTopic}`]
+      };
+
+      const body = [
+        `# ${input.title}`,
+        "",
+        "## 当前结论",
+        "",
+        input.summary.trim(),
+        "",
+        "## 事件时间线",
+        "",
+        nodeBlock,
+        "",
+        "## 我的笔记",
+        "",
+        "（留给你补充个人观察）",
+        ""
+      ].join("\n");
+
+      await atomicWrite(fullPath, stringifyMarkdownNote(fm, body));
+    }
+
+    await this.rebuildEventOverview();
+    return { relativePath, created, appended };
+  }
+
+  async rebuildEventOverview(): Promise<void> {
+    const eventsRoot = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
+    const relFiles = await listMarkdownRecursive(eventsRoot);
+
+    const activeLines: string[] = [];
+    const otherLines: string[] = [];
+
+    for (const rel of relFiles.sort().reverse()) {
+      const full = resolveSafeVaultPath(eventsRoot, rel);
+      const raw = await fs.readFile(full, "utf8");
+      const parsed = parseMarkdownNote(raw);
+      if (parsed.frontmatter["kind"] !== "event") continue;
+
+      const state = String(parsed.frontmatter["state"] ?? "跟进中");
+      const lastUpdate = String(parsed.frontmatter["last_update"] ?? "");
+      const noteName = path.basename(rel, ".md");
+      const conclusionMatch = parsed.body.match(/##\s+当前结论\s*\r?\n+([^\n]+)/);
+      const summary = conclusionMatch?.[1]?.trim() ?? "";
+
+      const line = `- [[${noteName}]] · ${state}${lastUpdate ? `（${lastUpdate}）` : ""}${summary ? `：${summary}` : ""}`;
+      if (state === "跟进中" || state === "已确认") {
+        activeLines.push(line);
+      } else {
+        otherLines.push(line);
+      }
+    }
+
+    const overviewBody = [
+      "# 事件总览",
+      "",
+      "## 跟进中",
+      "",
+      ...(activeLines.length > 0 ? activeLines : ["当前暂无跟进中的事件。"]),
+      "",
+      "## 待核实、已更正和已结束",
+      "",
+      ...(otherLines.length > 0 ? otherLines : ["暂无记录。"]),
+      "",
+      "[[资讯中心|回到首页]]",
+      ""
+    ].join("\n");
+
+    const overviewPath = resolveSafeVaultPath(this.vaultRoot, "00-首页/事件总览.md");
+    await atomicWrite(
+      overviewPath,
+      stringifyMarkdownNote(
+        { kind: "event_index", updated_at: new Date().toISOString() },
+        overviewBody
+      )
+    );
+  }
+}

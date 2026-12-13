@@ -131,6 +131,45 @@ export class StagingQueue {
     return { proposal, deduplicated: false };
   }
 
+  async getProposal(proposalId: string): Promise<ActionProposal | null> {
+    await this.ensureDirs();
+    const files = (await fs.readdir(this.proposalsDir)).filter((f) => f.endsWith(".json"));
+    for (const f of files) {
+      const raw = await fs.readFile(path.join(this.proposalsDir, f), "utf8");
+      const proposal = JSON.parse(raw) as ActionProposal;
+      if (proposal.proposalId === proposalId) {
+        return proposal;
+      }
+    }
+    return null;
+  }
+
+  async updateProposalStatus(
+    proposalId: string,
+    status: ActionProposal["status"],
+    extraPayload?: Record<string, unknown>
+  ): Promise<ActionProposal | null> {
+    await this.ensureDirs();
+    const files = (await fs.readdir(this.proposalsDir)).filter((f) => f.endsWith(".json"));
+    for (const f of files) {
+      const fullPath = path.join(this.proposalsDir, f);
+      const raw = await fs.readFile(fullPath, "utf8");
+      const proposal = JSON.parse(raw) as ActionProposal;
+      if (proposal.proposalId === proposalId) {
+        const updated: ActionProposal = {
+          ...proposal,
+          status,
+          payload: extraPayload ? { ...proposal.payload, ...extraPayload } : proposal.payload
+        };
+        const tmpPath = `${fullPath}.${randomUUID()}.tmp`;
+        await fs.writeFile(tmpPath, JSON.stringify(updated, null, 2), { mode: 0o600 });
+        await fs.rename(tmpPath, fullPath);
+        return updated;
+      }
+    }
+    return null;
+  }
+
   async listProposals(statusFilter?: ActionProposal["status"]): Promise<ActionProposal[]> {
     await this.ensureDirs();
     const files = (await fs.readdir(this.proposalsDir)).filter((f) => f.endsWith(".json")).sort();
