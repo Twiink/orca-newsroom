@@ -15,7 +15,7 @@ tags:
 | 数据层 | 位置 | 换机时需要拷贝吗？ |
 |---|---|---|
 | 运行账本（期次清单、定稿 SHA-256、归档/投递状态、快讯去重、单活主力机租约） | Server 端 PostgreSQL（`newsroom` schema） | **不需要**（常驻 Server，新机连接后自动接管） |
-| Obsidian 资讯仓库（报告、原始简报、榜单、事件时间线、研究、收藏、关注与偏好） | 私有 Git 仓库（未来可扩展 S3/R2/OSS） | 通过 `git clone` 同步至新机任意目录 |
+| Obsidian 资讯仓库（报告、原始简报、榜单、事件时间线、研究、收藏、关注与偏好） | 私有 Git 仓库或 S3 兼容对象存储（S3 / R2 / OSS） | 通过 `git clone` 或 `S3VaultSyncAdapter.pull()` 同步至新机任意目录 |
 | 本地检索缓存与 Staging（`fts-cache.sqlite`、`staging/`） | Client 端仓库外 `data_dir` | **不需要**（换机后运行 `newsroom init` / `sync` 自动全量重建） |
 | 凭据（`NEWSROOM_READ_TOKEN`、`NEWSROOM_SYNC_TOKEN`） | 系统 Keychain / `libsecret` 或本机 0600 `.env` | 手动安全导入新机凭据库，绝不写入 Git |
 

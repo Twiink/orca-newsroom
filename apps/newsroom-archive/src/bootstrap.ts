@@ -22,6 +22,7 @@ export function buildOrcaBootstrapPlan(
     mcpCommand: string;
     orcaCommand?: string;
     newsroomCliCommand?: string;
+    configPath?: string;
   }
 ): OrcaBootstrapCommand[] {
   const orca = options.orcaCommand ?? process.env["ORCA_CLI_COMMAND"] ?? "orca";
@@ -29,6 +30,8 @@ export function buildOrcaBootstrapPlan(
   const tz = config.general.timezone;
   const runsIn = config.channel.orca?.runsIn ?? "chat";
   const newsroomBin = options.newsroomCliCommand ?? "newsroom";
+  const quoteShellArg = (arg: string) => (/\s/.test(arg) ? `'${arg.replace(/'/g, `'\\''`)}'` : arg);
+  const configFlag = options.configPath ? ` --config ${quoteShellArg(options.configPath)}` : "";
 
   return [
     {
@@ -97,7 +100,7 @@ export function buildOrcaBootstrapPlan(
         "--trigger",
         config.schedule.breakingCheckCron,
         "--precheck",
-        `${newsroomBin} check-breaking`,
+        `${newsroomBin} check-breaking${configFlag}`,
         "--precheck-timeout",
         "30",
         "--timezone",

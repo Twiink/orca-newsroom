@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { sha256Hex } from "@orca-newsroom/core";
 import { buildServer } from "../src/app.js";
 
-describe("Stage 3: Breaking news candidate queue & delivery deduplication", () => {
+describe("Breaking news candidate queue & delivery deduplication", () => {
   it("auto-queues whitelisted outages on ingest, exposes /breaking/pending, and deduplicates same fact", async () => {
     const app = buildServer();
 

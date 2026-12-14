@@ -19,13 +19,14 @@ Usage:
 Commands:
   doctor                          检查本机运行环境、配置、Server、Orca CLI 与 Vault 同步状态
   init [--vault <dir>] [--claim]  初始化配置、专用 Obsidian 仓库骨架、本地 FTS 索引与单活租约
-  sync [--edition <id>] [--local] 同步 Server 原件、归档 Staging 定稿与事件、重建 FTS 并执行 Git 同步
+  sync [--edition <id>] [--local] [--verify]
+                                  同步 Server 原件、归档 Staging 定稿与事件、重建 FTS 并执行 Git 同步
   bootstrap-orca [--apply]        预览（默认 dry-run）或执行 Orca Bot 工具绑定与早晚报/快讯日程创建
   proposals                       列出本地受保护队列中的待审个人指令提案
   verify-proposals                通过 Orca 原始用户消息独立核验并执行合法提案（自动拦截注入指令）
   approve <proposal_id>           人工批准并落盘指定提案（适用于非 Orca 通道或兜底确认）
   reject <proposal_id>            驳回指定待审提案
-  backfill --plan                 查看离线积压期次的 B 方案补报计划
+  backfill [--apply]              查看离线积压期次的 B 方案补报计划，加 --apply 同步归档并回写账本
   check-breaking                  供 Orca --precheck 使用的快讯候选检查，无候选返回非 0
   version                         显示版本信息
   help                            显示帮助
@@ -85,15 +86,33 @@ async function main(argv: string[]): Promise<number> {
       skipRemote: rest.includes("--local"),
       skipGitSync: rest.includes("--no-git")
     });
-    process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+    let verifiedProposals: unknown[] | undefined;
+    if (rest.includes("--verify")) {
+      const staging = new StagingQueue(config.client.dataDir);
+      const executor = new ProposalExecutor(config.vault.path, staging);
+      const channel = new OrcaChatChannel({
+        botName: config.channel.orca?.botName ?? config.general.projectName
+      });
+      verifiedProposals = await executor.verifyAndExecutePending(channel);
+    }
+    process.stdout.write(
+      JSON.stringify(
+        verifiedProposals ? { ...summary, verifiedProposals } : summary,
+        null,
+        2
+      ) + "\n"
+    );
     return 0;
   }
 
   if (cmd === "bootstrap-orca") {
     const config = await loadNewsroomConfig(configPath);
     const mcpEntry = path.resolve(repoRoot, "apps/newsroom-mcp/dist/index.js");
+    const cliEntry = path.resolve(repoRoot, "apps/newsroom-archive/dist/cli.js");
     const plan = buildOrcaBootstrapPlan(config, {
-      mcpCommand: `node ${mcpEntry}`
+      mcpCommand: `node ${mcpEntry}`,
+      newsroomCliCommand: `node ${cliEntry}`,
+      configPath
     });
     const apply = rest.includes("--apply");
     const results = await runOrcaBootstrap(plan, { apply });
@@ -140,13 +159,35 @@ async function main(argv: string[]): Promise<number> {
 
   if (cmd === "backfill") {
     const config = await loadNewsroomConfig(configPath);
+    const apply = rest.includes("--apply");
+    const token = apply
+      ? process.env[config.server.syncTokenEnv]
+      : process.env[config.server.readTokenEnv];
     const client = new NewsroomServerClient({
       baseUrl: config.server.baseUrl,
-      token: process.env[config.server.readTokenEnv]
+      token
     });
     const { editions } = await client.listEditions(50);
     const plan = planOfflineBackfill(editions);
-    process.stdout.write(JSON.stringify(plan, null, 2) + "\n");
+    if (!apply || plan.strategy === "none") {
+      process.stdout.write(JSON.stringify({ apply, plan }, null, 2) + "\n");
+      return 0;
+    }
+
+    for (const item of plan.orderedEditions) {
+      await syncWorkspace({
+        config,
+        client,
+        editionId: item.editionId,
+        skipGitSync: rest.includes("--no-git")
+      });
+      await client.updateEditionState(item.editionId, {
+        deliveryMode: plan.chatDeliveryMode === "summary" ? "summary" : "full",
+        deliveryStatus: "delivered",
+        publishedAt: new Date().toISOString()
+      });
+    }
+    process.stdout.write(JSON.stringify({ apply: true, appliedCount: plan.orderedEditions.length, plan }, null, 2) + "\n");
     return 0;
   }
 

@@ -14,7 +14,7 @@ export interface GitVaultSyncOptions {
 }
 
 /**
- * Git 同步适配器（首期默认实现；跨 Linux/macOS 启用 precomposeUnicode 以保证 NFC 一致性）。
+ * Git 同步适配器（跨 Linux/macOS 启用 precomposeUnicode 以保证 NFC 一致性）。
  */
 export class GitVaultSyncAdapter implements VaultSyncAdapter {
   readonly id = "git";

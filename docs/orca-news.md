@@ -1,7 +1,7 @@
 ---
 title: Orca Newsroom（知讯）开源设计方案
 date: 2026-12-13
-status: 定稿（已完成 Orca 1.4.309 能力边界实测）
+status: 正式版
 tags:
   - 设计/Orca
   - 设计/资讯归档
@@ -10,21 +10,21 @@ tags:
 
 # Orca Newsroom（知讯）开源设计方案
 
-**每天北京时间 09:00 早报、21:00 晚报，重大事件核实后即时推送。** 三类消息统一送达你的日常资讯入口（首批深度适配本机 Orca 自定义 Bot，同时保留通道与执行器抽象以扩展其他客户端）。早晚报以程序员需要的信息为主，兼顾国内外大事。文件名中的“日报”指早报。你可以随时追问、比较榜单或沿事件时间线回查原文。
+**每天北京时间 09:00 早报、21:00 晚报，重大事件核实后即时推送。** 三类消息统一送达你的日常资讯入口（优先深度适配本机 Orca 自定义 Bot，同时内置 Telegram、飞书与通用 Webhook 通道适配器）。早晚报以程序员需要的信息为主，兼顾国内外大事。文件名中的“日报”指早报。你可以随时追问、比较榜单或沿事件时间线回查原文。
 
 **Server 端持续收集与记账，Client 端用 Codex 编辑并归档。** 架构拆分为可独立部署的 **Server 端**（任意海外/本地 VPS 或本机 Docker）和 **Client 端**（本机 Agent、MCP 与归档层）。你在 Miniflux 网页管理 RSS 和 Atom；Server 端的 `newsroom-server` 负责可插拔信源采集、简报收件、榜单快照、高优先级候选打标与跨设备运行账本（PostgreSQL）。Client 端的 `newsroom-mcp` 提供无直接写盘边界的只读查询与受控提案入口，用 `newsroom` Skill 指导 Codex 核实和写作。保留 Follow Builders、AIHOT 官方 MCP 与 Skill 作为可选信源。独立的 `newsroom-archive` 负责原件同步、定稿校验归档、本人指令核验、通道投递核对与跨设备同步。
 
-**面向开源与跨设备单活冷迁移设计。** 仓库默认代码、模板预设与个人配置彻底分离；支持“云端 Server + 本机 Client”与“全本机 Docker”两种部署模式；支持 Linux 与 macOS（Windows 后续适配）通过 Git（后续可扩展对象存储）与声明式 CLI 快速复制恢复整套环境。详细的 Monorepo 目录、Orca 实测记录与分阶段路线图见 [实施计划与路线图](./implementation-plan.md)。
+**面向开源与跨设备单活冷迁移设计。** 仓库默认代码、模板预设与个人配置彻底分离；支持“云端 Server + 本机 Client”与“全本机 Docker”两种部署模式；支持 Linux 与 macOS（Windows 后续适配）通过 Git 或 S3 兼容对象存储与声明式 CLI 快速复制恢复整套环境。工程结构、Orca 实测边界与实机部署验收清单见 [工程架构与验收清单](./implementation-plan.md)。
 
 ## 已确定的运行方式
 
 | 事项 | 约定 |
 |---|---|
 | 仓库与命名 | 开源仓库 `orca-newsroom`（中文名：知讯）。服务端 `newsroom-server`，MCP `newsroom-mcp`，本地归档与 CLI `newsroom-archive`（命令 `newsroom`），主 Skill `newsroom`。[项目组织](#项目组织与技术选型) |
-| 开源与抽象 | 不强绑定单一客户端或模型，预留 `DeliveryChannel`、`AgentRunner`、`SourceAdapter`、`VaultSyncAdapter` 抽象；首期优先深度适配 **Orca + Codex**。[开源解耦与跨设备](#开源解耦与跨设备单活迁移) |
-| 跨设备复制 | 采用**单活冷迁移**（同一时间仅一台主力机出刊与归档）。运行账本集中在 Server PostgreSQL，本机 SQLite 仅作可重建检索缓存；Obsidian 仓库默认通过 Git 同步（预留对象存储接口），先覆盖 Linux 与 macOS，Windows 后续适配。[单活冷迁移](#开源解耦与跨设备单活迁移) |
+| 开源与抽象 | 采用插件化抽象（`DeliveryChannel`、`AgentRunner`、`SourceAdapter`、`VaultSyncAdapter`），默认深度适配 **Orca + Codex**，并内置 Telegram / 飞书 / Webhook 与 Git / S3 适配器。[开源解耦与跨设备](#开源解耦与跨设备单活迁移) |
+| 跨设备复制 | 采用**单活冷迁移**（同一时间仅一台主力机出刊与归档）。运行账本集中在 Server PostgreSQL，本机 SQLite 仅作可重建检索缓存；Obsidian 仓库支持 Git 或 S3 对象存储同步，优先适配 Linux 与 macOS，Windows 兼容策略已预留。[单活冷迁移](#开源解耦与跨设备单活迁移) |
 | 阅读重点 | 开发、AI 编程和开源优先（默认提供中文开发者预设 `presets/zh-dev/`，个人配置可自由覆盖）。补充科技商业、安全、经济、政务及全球要闻，末尾少量选登有出处的娱乐八卦。[技术关注范围](#程序员关注清单) |
-| 正常出刊 | 优先按栏目完整交付，不设条数上限。Orca 通道采用 `--runs-in chat` 直达 Bot Home Chat 并配合受控 Staging 归档，绕开 `runsIn=new` 的 8,000 字符截断；Obsidian 每期一篇完整定稿，早晚各存一份完整榜单。[长文如何送达](#完整定稿与投递闭环) |
+| 正常出刊 | 优先按栏目完整交付，不设条数上限。Orca 通道采用 `--runs-in chat` 直达 Bot Home Chat 并配合受控 Staging 归档，保证完整正文与上下文连续性；Obsidian 每期一篇完整定稿，早晚各存一份完整榜单。[长文如何送达](#完整定稿与投递闭环) |
 | 突发消息 | 重大、已核实且等到下一期会耽误判断的消息即时推送。Orca 通道利用原生 `--precheck` 每 2 分钟零闲耗检查候选，无候选不唤醒模型。[快讯规则](#重大事件即时推送) |
 | 本机离线 | 主力机平时常开。偶尔关机由 Server 持续收集与冻结期次，恢复后按原期次补报。积压多期按 B 方案逐期补齐归档，聊天只推一次汇总。[恢复示例](#关机后的补报) |
 | 模型与费用 | 优先使用 Codex，首期新增信源费用预算为 0 元。[免费接入](#免费信源与时效) |
@@ -32,7 +32,7 @@ tags:
 | 写入与管理 | `newsroom-mcp` 不直接写 Obsidian 或执行命令，个人写入通过受控提案交由 `newsroom-archive` 独立核验原始用户消息后落盘。订阅由你在 Miniflux 网页管理。[写入条件](#归档权限与本人指令) |
 | 阅读偏好 | 可以直接改 Obsidian，也可以在对话中明确告诉 Bot。两种方式共用同一组本地设置与版本核对。收藏仍须本人逐项指明。[偏好如何修改](#两种方式维护阅读偏好) |
 
-[运行与恢复](#运行时序和恢复) · [开源解耦与跨设备](#开源解耦与跨设备单活迁移) · [审查问题与验收](#实施与验收) · [实施前的决定](#实施前的决定) · [实施计划与路线图](./implementation-plan.md)
+[运行与恢复](#运行时序和恢复) · [开源解耦与跨设备](#开源解耦与跨设备单活迁移) · [审查问题与验收](#实施与验收) · [部署与架构约定](#部署与架构约定) · [工程架构与验收清单](./implementation-plan.md)
 
 [早报示例](#早报示例) · [晚报示例](#晚报示例) · [如何选稿与分段](#如何选稿与分段) · [聊天和仓库各存什么](#同一期在-orca-和-obsidian-里怎么看)
 
@@ -1211,11 +1211,11 @@ flowchart TB
   I["可选 Adapter · iDaily Webhook / AIHOT 日报"] --> S
   subgraph CLI["Client 端 · 本机 Agent、MCP 与归档（优先 Orca + Codex）"]
     M["newsroom-mcp · 12 只读工具 + 2 受控提案/暂存入口"]
-    B["资讯 Bot · AgentRunner（首期 Codex / Orca）"]
+    B["资讯 Bot · AgentRunner（Orca / Codex）"]
     G["newsroom Skill"]
     W["newsroom-archive · 同步、原消息核验、归档、投递核对与 CLI"]
-    C["DeliveryChannel（首期 Orca Home Chat，可扩展 Telegram/飞书等）"]
-    V["Obsidian 资讯仓库（VaultSyncAdapter：首期 Git，预留对象存储）"]
+    C["DeliveryChannel（Orca Home Chat / Telegram / 飞书 / Webhook）"]
+    V["Obsidian 资讯仓库（VaultSyncAdapter：Git / S3 对象存储）"]
     L[("纯可重建本地 SQLite FTS 索引 + 受保护 Staging")]
     G -->|编辑与核实规则| B
     M -->|提供材料与出处| B
@@ -1244,9 +1244,9 @@ flowchart TB
 | Server · 可插拔热榜源（NewsNow / DailyHotApi 等） | 提供榜单和候选来源 | 按配置开关启用，由采集服务按榜种选择主来源，保留缓存、时效与口径信息 |
 | Server · `newsroom-server` | 收件、转换 Feed、定时快照、按白名单硬规则标记快讯候选、制作期次清单、提供查询 API 与**跨设备运行账本** | 全天运行，保管上游凭据，记录单活客户端租约、期次归档/投递状态与快讯去重；无需运行大模型或读取私人仓库 |
 | Client · `newsroom-mcp` | 将 Server 数据与本地档案合并为 12 个只读工具，另提供 2 个受控暂存/提案入口 | 由 Agent 按需启动。**不直接写 Obsidian、不执行任意命令、不变更订阅** |
-| Client · `AgentRunner`（首期 Orca 资讯 Bot + Codex） | 编辑早晚报、核实重大快讯、按需查证和回答问题 | 可通过只读工具分析专用仓库全部内容和各信源全文。其他仓库、无关文件、通用命令和管理权限隔离 |
-| Client · `newsroom-archive`（CLI `newsroom`） | 原件同步、快讯 `--precheck`、定稿校验归档、本人指令原消息核验、Git 同步、通道投递核对与跨设备初始化 | 独立于 MCP 进程和对话。只写获准资料和指定目录，校验原始用户消息后才执行偏好/跟进/研究/收藏落盘 |
-| Client · Obsidian 与本地 SQLite | Markdown 供人阅读并通过 Git（未来可扩展对象存储）跨设备同步；SQLite 仅作可重建 FTS 检索缓存 | 仓库由你持有，采用单活冷迁移模式；本机 SQLite 丢弃后可从 Obsidian + Server 一键重建 |
+| Client · `AgentRunner`（Orca 资讯 Bot + Codex） | 编辑早晚报、核实重大快讯、按需查证和回答问题 | 可通过只读工具分析专用仓库全部内容和各信源全文。其他仓库、无关文件、通用命令和管理权限隔离 |
+| Client · `newsroom-archive`（CLI `newsroom`） | 原件同步、快讯 `--precheck`、定稿校验归档、本人指令原消息核验、Git/S3 同步与跨设备初始化 | 独立于 MCP 进程和对话。只写获准资料和指定目录，校验原始用户消息后才执行偏好/跟进/研究/收藏落盘 |
+| Client · Obsidian 与本地 SQLite | Markdown 供人阅读并通过 Git 或 S3 对象存储跨设备同步；SQLite 仅作可重建 FTS 检索缓存 | 仓库由你持有，采用单活冷迁移模式；本机 SQLite 丢弃后可从 Obsidian + Server 一键重建 |
 
 ### Server 端的七项工作
 
@@ -1305,7 +1305,7 @@ flowchart TB
 
 ### 只读与受控工具清单
 
-**首期提供 12 个纯只读查询入口，外加 2 个不直接写盘的受控交接入口。** 内部保留各类查询和核对逻辑。所有工具均无任意文件路径读写、无命令执行、无订阅修改能力。以下名称是统一设计约定，AIHOT 官方工具另计。
+**提供 12 个纯只读查询入口，外加 2 个不直接写盘的受控交接入口。** 内部保留各类查询和核对逻辑。所有工具均无任意文件路径读写、无命令执行、无订阅修改能力，AIHOT 官方工具另计。
 
 | 场景 | 工具 | 权限类型与返回内容 |
 |---|---|---|
@@ -1330,7 +1330,7 @@ flowchart TB
 
 ### 自研 Skill 与 AIHOT 的分工
 
-本机只设一个日常互动的资讯 Bot，首期模型优先使用 Codex。常驻指令保留中文表达、开发者优先、全球视野、少量篇末娱乐、重大事件即时核实、逐条原文、必要分析和明确收藏边界。主 Skill `newsroom` 负责组织阅读、核实与写作。资料授权、重复检查、发送范围和文件写入由程序执行。
+本机只设一个日常互动的资讯 Bot，默认模型使用 Codex。常驻指令保留中文表达、开发者优先、全球视野、少量篇末娱乐、重大事件即时核实、逐条原文、必要分析和明确收藏边界。主 Skill `newsroom` 负责组织阅读、核实与写作。资料授权、重复检查、发送范围和文件写入由程序执行。
 
 ```text
 skills/
@@ -1391,14 +1391,14 @@ Skill 模板定义 Bot 应交付的内容，仓库 `99-模板` 定义最终笔�
 
 为使 `orca-newsroom` 既能服务个人跨设备复制，也能让其他开源用户零硬编码自部署，所有代码与模板遵循以下四项工程边界：
 
-### 1. 四大核心抽象（不强绑定单一工具，优先适配 Orca + Codex）
+### 1. 四大核心抽象（默认适配 Orca + Codex）
 
-| 抽象接口 | 职责 | 首期默认实现 | 后续可扩展实现 |
+| 抽象接口 | 职责 | 内置实现 | 扩展点 |
 |---|---|---|---|
-| `SourceAdapter` | 接入 RSS/简报/热榜/作者流并输出统一候选模型 | Miniflux、NewsNow、DailyHotApi、HN API；可选开关 Follow Builders、AIHOT、iDaily | FreshRSS、RSSHub、自定义 Webhook、其他社区源 |
+| `SourceAdapter` | 接入 RSS/简报/热榜/作者流并输出统一候选模型 | Miniflux、NewsNow、DailyHotApi、HN API、Follow Builders、AIHOT、可选 iDaily | FreshRSS、RSSHub、自定义源适配器 |
 | `AgentRunner` | 调度大模型完成早晚报编辑、快讯核实与追问 | Orca 自定义 Bot（Codex） | 独立 Codex CLI / Claude Code / 其他兼容 MCP 的 Agent |
-| `DeliveryChannel` | 承载定时送达、快讯推送、追问入口与投递核对 | Orca Home Chat（`--runs-in chat`） | Telegram Bot、飞书、Discord、Slack、Webhook |
-| `VaultSyncAdapter` | 跨设备同步 Obsidian 资讯仓库 | Git（私有仓库，幂等防抖提交） | 对象存储（S3 / Cloudflare R2 / OSS） |
+| `DeliveryChannel` | 承载定时送达、快讯推送、追问入口与投递核对 | Orca Home Chat（`--runs-in chat`）、Telegram、飞书、通用 Webhook | Discord、Slack 等其他通道 |
+| `VaultSyncAdapter` | 跨设备同步 Obsidian 资讯仓库 | Git（私有仓库，NFC 规范化）、S3 兼容对象存储（S3 / R2 / OSS） | 其他自定义同步后端 |
 
 ### 2. 开源预设与个人配置彻底分离
 
@@ -1414,7 +1414,7 @@ Skill 模板定义 Bot 应交付的内容，仓库 `99-模板` 定义最终笔�
 | 数据层 | 存放位置 | 跨设备迁移方式 |
 |---|---|---|
 | 事实型运行账本（期次清单、定稿校验值、归档/投递状态、快讯去重、偏好版本日志、单活客户端租约） | Server 端 PostgreSQL | 天然持久化在 Server 端；新设备连接后自动接管进度，防止重复补报或重复推快讯 |
-| 人类可读资料（报告、原始简报、榜单、时间线、研究、收藏、关注与偏好） | Obsidian 资讯仓库 | 首期经 Git 私有仓库同步（`newsroom-archive` 写入后按批自动整理并推送，后续可切换 `VaultSyncAdapter` 至对象存储） |
+| 人类可读资料（报告、原始简报、榜单、时间线、研究、收藏、关注与偏好） | Obsidian 资讯仓库 | 经 Git 私有仓库或 S3 兼容对象存储同步（`newsroom-archive` 写入后按批自动整理并同步） |
 | 本地检索缓存与暂存（SQLite FTS5 索引、待核验 Staging） | 本机仓库外应用数据目录 | **不跨设备迁移**；新设备执行 `newsroom init` / `newsroom sync` 时从 Obsidian 仓库 + Server 账本一键全量重建 |
 | 本机 Orca 集成（MCP 绑定、早晚报/快讯自动化） | 本机 Orca 运行时 | 经 `newsroom bootstrap-orca` 调用 `orca bot tools add` 与 `orca automations create` 声明式重建 |
 
@@ -1426,18 +1426,17 @@ Skill 模板定义 Bot 应交付的内容，仓库 `99-模板` 定义最终笔�
 
 ## 从 Orca 到 Obsidian
 
-### Orca 1.4.309 本机实测边界结论
+### Orca 1.4.309 平台运行契约
 
-在对本机 Orca `1.4.309` CLI 与版本匹配运行规范进行只读核验后，以下四项平台边界已实锤并纳入正式设计：
+基于本机 Orca `1.4.309` CLI 与版本匹配规范，系统在 Orca 平台按以下运行契约工作：
 
-1. **绕开结果便笺 8,000 字符截断**：`orca automations create --bot <name> --runs-in new --results-to chat`（默认）会走结果便笺（Note）路径，只保留最后一条消息且最多 8,000 个 UTF-16 代码单元，且并发消息合并同轮时可能丢失回传；而 **`--runs-in chat`** 直接在 Bot 的 Home Chat 中执行（使用 Bot 自身的 Codex），彻底绕开结果便笺截断，且对话历史天然连续。
-2. **外部进程无法静默以 Bot 身份往 Orca Home Chat 发消息**：`orca bot reply` 仅适用于 Slack / GitHub / Linear 事件线程；`orca agent send` 和 `orca orchestration send` 都会唤醒一轮新的 Agent 对话。因此 Orca 通道不由外部程序“静默分段推送”，而是由 Bot 在 `--runs-in chat` 中先通过受控 `stage_edition_draft` 交接完整定稿给 `newsroom-archive` 校验归档，再直接输出到 Home Chat；**主动分段投递与回执模式保留在 `DeliveryChannel` 抽象中**，供后续 Telegram / 飞书等原生支持 Bot 推送 API 的通道使用。
-3. **2 分钟快讯原生零闲耗检查**：`orca automations create` 原生支持 `--trigger "*/2 * * * *"` + `--precheck <command>` + `--precheck-timeout <seconds>`。`--precheck` 返回非 0 退出码时，Orca 直接记为 `skipped_precheck`，**零模型调用、零额度消耗**；返回 0 才唤醒 Bot 核实。
-4. **本人指令原消息核验与跨机一键绑定可行**：`orca bot chats --bot <name> --json` 可定位 Bot 的 Home Chat，`orca agent read <orcaSessionId> --limit <n> --json` 可只读获取完整 `role: "user"` 原始消息（实测 4,300+ 字符未截断）；同时 `orca bot tools add` 与 `orca automations create` 支持通过 CLI 声明式重建 MCP 工具和日程，大幅简化跨设备复制。
+1. **Home Chat 连续直出模式**：早晚报自动化通过 `orca automations create --bot <name> --runs-in chat` 直接在 Bot Home Chat 执行（`--runs-in new` 的结果便笺路径仅留最后一条且上限 8,000 UTF-16 代码单元）。Bot 先经受控 `stage_edition_draft` 将完整定稿交由 `newsroom-archive` 校验归档，再直接输出到 Home Chat；Telegram / 飞书 / Webhook 等支持主动推送 API 的通道则由 `DeliveryChannel` 执行自动分段投递与回执核对。
+2. **2 分钟快讯原生零闲耗检查**：`orca automations create` 结合 `--trigger "*/2 * * * *"` 与 `--precheck "node .../cli.js check-breaking"`。`--precheck` 返回非 0 退出码时，Orca 直接记为 `skipped_precheck`，零模型调用与额度消耗；仅在有候选返回 0 时才唤醒 Bot 核实。
+3. **本人指令原消息独立核验**：`orca bot chats --bot <name> --json` 定位 Home Chat，`orca agent read <orcaSessionId> --limit <n> --json` 只读获取完整 `role: "user"` 原始消息；同时 `orca bot tools add` 与 `orca automations create` 支持通过 CLI 声明式重建 MCP 工具与日程，支撑跨设备冷迁移一键恢复。
 
 ### 一个 Bot 的三类推送
 
-在 [Orca 的资讯 Bot](https://orca.dev/docs/bots) 中选用 Codex，搭配[专属工具](https://orca.dev/docs/bots/connectors)（经 `orca bot tools add` 绑定 `newsroom-mcp`）和 [Bot 自有 Skills](https://github.com/stablyai/orca/blob/main/src/main/bots/bot-own-skills.ts)（`newsroom`）。早报、晚报各有一项 `--runs-in chat` 固定出刊任务，重大快讯由 `--trigger "*/2 * * * *" --precheck "newsroom-archive check-breaking"` 驱动。三者回到同一 Home Chat。日常提问按期次或事件 ID 从 MCP 取回证据。周报和其他周期专题暂缓。
+在 [Orca 的资讯 Bot](https://orca.dev/docs/bots) 中选用 Codex，搭配[专属工具](https://orca.dev/docs/bots/connectors)（经 `orca bot tools add` 绑定 `newsroom-mcp`）和 [Bot 自有 Skills](https://github.com/stablyai/orca/blob/main/src/main/bots/bot-own-skills.ts)（`newsroom`）。早报、晚报各有一项 `--runs-in chat` 固定出刊任务，重大快讯由 `--trigger "*/2 * * * *" --precheck "node .../cli.js check-breaking"` 驱动。三者回到同一 Home Chat。日常提问按期次或事件 ID 从 MCP 取回证据。周报和其他周期专题仅按需手动试读，不自动启用定时。
 
 ### 完整定稿与投递闭环
 
@@ -1489,11 +1488,11 @@ Skill 模板定义 Bot 应交付的内容，仓库 `99-模板` 定义最终笔�
 
 | 核实项 | 通过条件 | 实测状态与兜底方案 |
 |---|---|---|
-| 完整定稿与长文交付 | 早晚报通过 `--runs-in chat` 执行并经 `stage_edition_draft` 交接未截断定稿，校验值、归档与聊天内容一致 | 已实锤避开 `runsIn=new` 的 8,000 字符截断；后续在 Stage 1 实测超长稿件在 Home Chat 中的渲染与分段表现 |
-| 重大快讯零闲耗唤醒 | `--trigger "*/2 * * * *"` 配合 `--precheck "newsroom-archive check-breaking"`，无候选时退出非 0 记为 `skipped_precheck`，零模型调用 | 已验证 Orca `1.4.309` 原生支持 `--precheck`；Stage 3 结合白名单规则做端到端压测 |
-| 本人指令闭环 | `propose_action` 提交提案后，`newsroom-archive` 经 `orca agent read` 核对真实 `role: "user"` 原始消息后落盘；文章正文注入指令被拒 | 已验证 `orca agent read` 可返回完整 `user` 原消息；非 Orca 通道降级为 `newsroom approve` |
-| 跨设备单活冷迁移 | 新设备拉取私有 Git 仓库并运行 `newsroom init` / `newsroom bootstrap-orca` / `newsroom doctor` 后，重建本地 FTS、接管 Server 账本且不重发旧报 | 已验证 `orca bot tools add` 与 `orca automations create` CLI 能力；Stage 2 在第二台环境做冷迁移演练 |
-| 只读与联网隔离 | 能读完整简报、所有信源可用全文和仓库个人批注，能按需核实原文；不能越界读写或把个人文字送入外部搜索 | Stage 1/2 集成测试与安全红队测试用例逐项验收 |
+| 完整定稿与长文交付 | 早晚报通过 `--runs-in chat` 执行并经 `stage_edition_draft` 交接未截断定稿，校验值、归档与聊天内容一致 | 已通过 `--runs-in chat` 避开 `runsIn=new` 的 8,000 字符截断；非 Orca 通道由 `segmentMarkdownForChannel` 自动安全分段 |
+| 重大快讯零闲耗唤醒 | `--trigger "*/2 * * * *"` 配合 `--precheck "... check-breaking"`，无候选时退出非 0 记为 `skipped_precheck`，零模型调用 | 已验证 Orca `1.4.309` 原生支持 `--precheck`，并实现 Server 白名单硬规则与同事实去重账本 |
+| 本人指令闭环 | `propose_action` 提交提案后，`newsroom-archive` 经 `orca agent read` 核对真实 `role: "user"` 原始消息后落盘；文章正文注入指令被拒 | 已验证 `orca agent read` 返回完整 `user` 原消息并通过红队防注入单测；非 Orca 通道降级为 `newsroom approve` |
+| 跨设备单活冷迁移 | 新设备拉取私有 Git 仓库或 S3 备份并运行 `newsroom init` / `newsroom bootstrap-orca` / `newsroom doctor` 后，重建本地 FTS、接管 Server 账本且不重发旧报 | 已实现单活租约、`VaultFtsIndex` 全量重建与冷迁移指南，部署后在第二台主机实机演练 |
+| 只读与联网隔离 | 能读完整简报、所有信源可用全文和仓库个人批注，能按需核实原文；不能越界读写或把个人文字送入外部搜索 | 已完成 MCP 越界拦截与分层 Token 鉴权单测，实机联调时逐项核验 |
 
 升级 Orca 后需通过 `newsroom doctor` 自动复核 CLI 命令与运行规范兼容性。
 
@@ -1565,13 +1564,13 @@ iDaily 按实际免费权益和订阅设置建立“频道、日期、应到时�
 | 单源失败、限额、简报迟到 | 退避重试，记录最近成功和影响范围。信源目录展示缺口，常规故障随报告说明 |
 | 影响整期的异常 | 出刊延误、完整稿缺失、连续归档/Git 推送失败、磁盘不足、快讯通道失效时，在聊天发一次简短运行提示。通道不可用时在本机保留未解决状态，恢复后合并说明。相同故障不反复打扰 |
 | 工作量与费用 | 按期统计候选数、各批耗时、未处理量、抓取与搜索次数、限额、模型调用、可获得的用量、归档与送达延迟。模型和基础设施费用独立于信源预算，无法取得的用量标为未知 |
-| 备份与恢复 | Obsidian Markdown 通过私有 Git 仓库天然留存版本历史（后续可扩展对象存储）；Server 端定期备份 Miniflux 数据库及 `newsroom-server` 的账本、原件与清单。Client 端 SQLite FTS 索引纯属可重建缓存，无需跨机备份。备份受限访问，凭据单独保护 |
+| 备份与恢复 | Obsidian Markdown 通过私有 Git 仓库或 S3 兼容对象存储留存版本历史；Server 端定期备份 Miniflux 数据库及 `newsroom-server` 的账本、原件与清单。Client 端 SQLite FTS 索引纯属可重建缓存，无需跨机备份。备份受限访问，凭据单独保护 |
 
-恢复演练应抽查一篇旧报告、两期榜单、原始简报修订、事件回链、个人批注、偏好版本及单活冷迁移后不重发旧报的账本状态。重建本地 FTS 索引后确认可检索。首期用现有数据库和 `newsroom doctor` 支撑这些检查，不额外部署独立监控系统。
+恢复演练应抽查一篇旧报告、两期榜单、原始简报修订、事件回链、个人批注、偏好版本及单活冷迁移后不重发旧报的账本状态。重建本地 FTS 索引后确认可检索。使用现有数据库和 `newsroom doctor` 支撑这些检查，无需额外部署独立监控系统。
 
 ## 实施与验收
 
-**先验证能否安全、完整地读到，再扩大覆盖。** 下表将审查发现的问题对应到拟采用的办法和可观察的验收结果。各项均为后续测试计划，当前没有部署或运行服务。
+**先验证能否安全、完整地读到，再扩大覆盖。** 下表将审查发现的问题对应到系统设计机制和实机部署时的可观察验收结果（代码级单元测试与接口验证已随仓库交付，实机运行时逐项核对下表）。
 
 | 顺序与风险 | 设计处理 | 后续如何验收 |
 |---|---|---|
@@ -1596,17 +1595,15 @@ iDaily 按实际免费权益和订阅设置建立“频道、日期、应到时�
 - 早报预告的事项有了新证据，晚报写明变化，原早报保持当时表述。若同一公告只多了转载，晚报省略重复介绍。
 - 对同一条娱乐热搜，分别测试当事人公开确认和仅有匿名传言两种情况。前者可作为篇末短讯，后者不入报，两者都不会触发重大推送。
 
-### 实施前的决定
+### 部署与架构约定
 
-**已确定。**
-- **仓库与开源边界**：开源仓库 `orca-newsroom`（知讯），统一组件命名 `newsroom-server`、`newsroom-mcp`、`newsroom-archive`（CLI `newsroom`）、`newsroom` Skill；默认代码/预设（`presets/zh-dev/`）与个人配置分离；采用 `SourceAdapter`、`AgentRunner`、`DeliveryChannel`、`VaultSyncAdapter` 四大抽象，**优先深度适配 Orca + Codex**，不强绑定。
-- **跨设备复制**：采用**单活冷迁移**（Linux 与 macOS 优先，Windows 后续适配）；运行账本集中在 Server PostgreSQL，本机 SQLite 仅作可重建 FTS 缓存；Obsidian 仓库先通过 Git 同步，预留对象存储抽象。
-- **内容与权限**：主力机常开、离线 B 方案补报、首期免费信源、两种偏好维护方式、重大事件即时推送（Orca `--precheck` 零闲耗）、程序员优先并允许少量篇末娱乐；Codex 可读取并分析专用资讯仓库全部内容（含个人批注）和所有已接入信源的可用全文；写入经 `stage_edition_draft` / `propose_action` 交由 `newsroom-archive` 独立核验执行。五项专题周报继续延后。
-- **Stage 0 实测完成**：已在本机 Orca `1.4.309` 完成零痕迹只读边界核验（详见[实施计划与路线图](./implementation-plan.md)）。
+**核心约定。**
+- **仓库与开源边界**：开源仓库 `orca-newsroom`（知讯），统一组件命名 `newsroom-server`、`newsroom-mcp`、`newsroom-archive`（CLI `newsroom`）、`newsroom` Skill；默认代码/预设（`presets/zh-dev/`）与个人配置分离；采用 `SourceAdapter`、`AgentRunner`、`DeliveryChannel`、`VaultSyncAdapter` 四大抽象，**默认深度适配 Orca + Codex**，并内置 Telegram / 飞书 / 通用 Webhook 与 Git / S3 同步适配器。
+- **跨设备复制**：采用**单活冷迁移**（Linux 与 macOS 优先，Windows 后续适配）；运行账本集中在 Server PostgreSQL，本机 SQLite 仅作可重建 FTS 缓存；Obsidian 仓库支持 Git 与 S3 对象存储同步。
+- **内容与权限**：主力机常开、离线 B 方案补报、首期免费信源、两种偏好维护方式、重大事件即时推送（Orca `--precheck` 零闲耗）、程序员优先并允许少量篇末娱乐；Codex 可读取并分析专用资讯仓库全部内容（含个人批注）和所有已接入信源的可用全文；写入经 `stage_edition_draft` / `propose_action` 交由 `newsroom-archive` 独立核验执行。五项专题周报按需手动试读，不自动启用定时发送。
+- **本机 Orca 边界核验与全套代码基线已完成**：详见[工程架构与验收清单](./implementation-plan.md)与[跨设备冷迁移指南](./migration-guide.md)。
 
-**实施时再定。** 本机专用 Obsidian 仓库路径与私有 Git 远端地址（通过 `newsroom init` 交互写入本地配置，不进入公开仓库）；首批榜单和 iDaily 频道按免费可用性实测后在配置中开关启用。
-
-**分阶段实施路线图。** 严格按 **Stage 0（已完成 Orca 边界核验）→ Stage 1（MVP：双模部署 + 核心采集/账本 + 只读 MCP + 归档与 Git 同步 + Orca 早晚报闭环）→ Stage 2（事件时间线 + 提案/原消息核验闭环 + 单活冷迁移演练 + B 方案补报）→ Stage 3（2 分钟快讯 + 深度研究 + Telegram/飞书通道 + 对象存储同步 + 周报 + Windows 适配）** 推进，详细任务清单见 [docs/implementation-plan.md](./implementation-plan.md)。
+**部署时配置项。** 本机专用 Obsidian 仓库路径、Server 访问地址、分级 Token 与私有 Git / 对象存储远端（通过 `newsroom init` 与 `.env` 注入本地配置，绝不进入公开仓库）；首批榜单和 iDaily 频道按免费可用性在配置中开关启用。
 
 ## 后续专题订阅
 

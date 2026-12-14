@@ -56,7 +56,7 @@ function createMockOrcaChannel(entries: Array<{ kind: string; role?: string; tex
   });
 }
 
-describe("Stage 2: EventTimelineManager", () => {
+describe("EventTimelineManager", () => {
   it("creates, deduplicates reruns, appends cross-edition progress, preserves user notes, and refreshes overview", async () => {
     const vaultRoot = await makeTempDir("newsroom-events-");
     const archiver = new VaultArchiver(vaultRoot);
@@ -125,7 +125,7 @@ describe("Stage 2: EventTimelineManager", () => {
   });
 });
 
-describe("Stage 2: ProposalExecutor & Red-Team Prompt-Injection Defense", () => {
+describe("ProposalExecutor & Red-Team Prompt-Injection Defense", () => {
   it("blocks prompt-injected collect proposal when latest real user message did not request it", async () => {
     const vaultRoot = await makeTempDir("newsroom-redteam-vault-");
     const dataDir = await makeTempDir("newsroom-redteam-data-");
@@ -262,7 +262,7 @@ describe("Stage 2: ProposalExecutor & Red-Team Prompt-Injection Defense", () => 
   });
 });
 
-describe("Stage 2: Offline Backfill Plan (Scheme B)", () => {
+describe("Offline Backfill Plan (Scheme B)", () => {
   const makeEdition = (
     editionId: "2026-12-14-PM" | "2026-12-15-AM" | "2026-12-15-PM",
     deliveryStatus: "pending" | "delivered" = "pending"

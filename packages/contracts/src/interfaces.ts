@@ -30,7 +30,7 @@ export interface SourceAdapter {
 }
 
 /**
- * 2. 模型执行器抽象（首期优先适配 Orca + Codex，后续可扩展独立 CLI / 其他 MCP Agent）
+ * 2. 模型执行器抽象（默认适配 Orca + Codex，可扩展独立 CLI 或其他兼容 MCP 的 Agent）
  */
 export interface AgentRunner {
   readonly id: string;
@@ -43,7 +43,7 @@ export interface AgentRunner {
 }
 
 /**
- * 3. 投递通道抽象（首期优先 Orca Home Chat，后续可扩展 Telegram / 飞书 / Webhook）
+ * 3. 投递通道抽象（内置 Orca Home Chat、Telegram、飞书与通用 Webhook 实现）
  */
 export interface DeliverySegment {
   index: number;
@@ -80,7 +80,7 @@ export interface DeliveryChannel {
 }
 
 /**
- * 4. Obsidian 仓库同步抽象（首期默认 Git，后续可扩展对象存储 S3 / R2 / OSS）
+ * 4. Obsidian 仓库同步抽象（内置 Git 与 S3 兼容对象存储实现）
  */
 export interface VaultSyncResult {
   adapter: string;

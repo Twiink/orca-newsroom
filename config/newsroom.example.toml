@@ -36,7 +36,7 @@ path = "~/Documents/NewsroomVault"
 unicode_normalization = "NFC"
 
 [vault.sync]
-# 首期支持 "git"，后续可扩展 "s3"
+# 支持 "git" | "s3"
 adapter = "git"
 auto_commit = true
 auto_push = true
@@ -44,7 +44,7 @@ remote = "origin"
 branch = "main"
 
 [channel]
-# 首期默认 "orca-chat"，后续可扩展 "telegram" / "feishu" / "webhook"
+# 支持 "orca-chat" | "telegram" | "feishu" | "webhook"
 adapter = "orca-chat"
 
 [channel.orca]

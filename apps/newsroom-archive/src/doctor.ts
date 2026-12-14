@@ -24,7 +24,7 @@ export async function runDoctor(options: { configPath?: string } = {}): Promise<
   checks.push({
     name: "platform",
     ok: platform === "linux" || platform === "darwin",
-    details: `OS=${platform} (Stage 1-2 targets Linux & macOS; Windows planned in Stage 3)`
+    details: `OS=${platform} (supported platforms: Linux & macOS)`
   });
 
   const configPath = resolveDefaultConfigPath(options.configPath);

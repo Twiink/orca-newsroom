@@ -46,11 +46,11 @@ function normalizeForMatch(text: string): string {
 }
 
 /**
- * Orca Home Chat 通道适配器（首期默认实现）。
- * 基于 Orca 1.4.309 实测边界：
- * - 自动化使用 `--runs-in chat` 直出 Home Chat，不通过外部进程静默注入消息；
+ * Orca Home Chat 通道适配器（默认交互通道实现）。
+ * 基于 Orca 1.4.309 运行规范：
+ * - 自动化使用 `--runs-in chat` 直出 Home Chat，保持完整正文与上下文连续性；
  * - 本人指令核验经 `orca bot chats` + `orca agent read` 只读核对最近真实 `role: "user"` 原始消息，
- *   彻底阻断文章正文、工具输出或模型幻觉伪造的个人写入指令。
+ *   阻断文章正文或工具输出伪造的个人写入指令。
  */
 export class OrcaChatChannel implements DeliveryChannel {
   readonly id = "orca-chat";
