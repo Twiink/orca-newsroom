@@ -2,7 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { sha256Hex, StagingQueue, stringifyMarkdownNote, VaultFtsIndex } from "../src/index.js";
+import {
+  buildReportLinks,
+  formatChatSummaryWithLinks,
+  sha256Hex,
+  StagingQueue,
+  stringifyMarkdownNote,
+  VaultFtsIndex
+} from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -121,5 +128,69 @@ describe("StagingQueue (protected handoff & idempotency)", () => {
     });
     expect(p2.deduplicated).toBe(true);
     expect(p2.proposal.proposalId).toBe(p1.proposal.proposalId);
+  });
+
+  it("supports incremental section staging, ordering, event merging, and report link formatting", async () => {
+    const dataDir = await makeTempDir("newsroom-sections-");
+    const queue = new StagingQueue(dataDir);
+
+    await queue.upsertDraftSection({
+      editionId: "2026-12-15-AM",
+      revision: 1,
+      sectionKey: "open_source",
+      order: 40,
+      title: "开源项目深度精选",
+      markdown: "## 开源项目深度精选\n\n项目详情 A。",
+      eventUpdates: [
+        {
+          eventId: "ev-demo",
+          title: "测试事件",
+          primaryTopic: "软件开发",
+          state: "已确认",
+          summary: "第一版摘要",
+          evidenceUrls: ["https://example.org/a"]
+        }
+      ]
+    });
+    const status = await queue.upsertDraftSection({
+      editionId: "2026-12-15-AM",
+      revision: 1,
+      sectionKey: "header",
+      order: 10,
+      title: "导读",
+      markdown: "# 全球开发者早报 · 12 月 15 日\n\n## 今日导读\n\n概览。"
+    });
+    expect(status.sectionCount).toBe(2);
+    expect(status.sections.map((s) => s.sectionKey)).toEqual(["header", "open_source"]);
+
+    const assembled = await queue.assembleInProgressDraft("2026-12-15-AM", 1, [
+      {
+        eventId: "ev-demo",
+        title: "测试事件",
+        primaryTopic: "软件开发",
+        state: "跟进中",
+        summary: "补充摘要",
+        evidenceUrls: ["https://example.org/b"]
+      }
+    ]);
+    expect(assembled.markdown).toBe(
+      "# 全球开发者早报 · 12 月 15 日\n\n## 今日导读\n\n概览。\n\n## 开源项目深度精选\n\n项目详情 A。"
+    );
+    expect(assembled.eventUpdates).toHaveLength(1);
+    expect(assembled.eventUpdates[0]?.state).toBe("跟进中");
+    expect(assembled.eventUpdates[0]?.evidenceUrls).toEqual(["https://example.org/a", "https://example.org/b"]);
+
+    await queue.clearInProgressDraft("2026-12-15-AM", 1);
+    expect(await queue.getInProgressDraftStatus("2026-12-15-AM", 1)).toBeNull();
+
+    const links = buildReportLinks("2026-12-15-AM", "/home/xyz/NewsroomArchive");
+    expect(links.obsidianUri).toContain("obsidian://open?vault=NewsroomArchive&file=");
+    expect(links.filePath).toBe("/home/xyz/NewsroomArchive/01-每日资讯/2026/12/2026-12-15 日报.md");
+    const withLinks = formatChatSummaryWithLinks("# 全球开发者早报 · 12 月 15 日\n\n核心摘要。", "2026-12-15-AM", "/home/xyz/NewsroomArchive");
+    expect(withLinks).toContain("**阅读完整报告**");
+    expect(withLinks).toContain(links.obsidianUri!);
+    expect(withLinks).toContain(links.filePath!);
+    // Idempotent if called again
+    expect(formatChatSummaryWithLinks(withLinks, "2026-12-15-AM", "/home/xyz/NewsroomArchive")).toBe(withLinks);
   });
 });

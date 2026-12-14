@@ -5,7 +5,7 @@ import path from "node:path";
 import { createS3VaultSync, GitVaultSyncAdapter } from "@orca-newsroom/adapter-vault-sync";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId, NewsroomConfig, RankingBoardSnapshot } from "@orca-newsroom/contracts";
-import { Handoff, StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
+import { Handoff, StagingQueue, VaultFtsIndex, type SummaryHandoffRecord } from "@orca-newsroom/core";
 import { reservedEditions } from "./delivery.js";
 import { loadNewsroomConfig, saveNewsroomConfig } from "./config.js";
 import { EventTimelineManager } from "./events.js";
@@ -201,6 +201,7 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
 
   // 4. Archive validated staged drafts + update event timelines -> optionally update Server ledger
   const ready = new Set<EditionId>();
+  const summaryUpdates = new Map<EditionId, SummaryHandoffRecord | null>();
   for (const { draft } of latest.values()) {
     const id = draft.editionId;
     if (blocked.has(id)) continue;
@@ -211,9 +212,10 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
           remote.draftSha256 !== draft.contentSha256) {
         throw new Error(`${id} 与服务端同一修订号的校验值冲突`);
       }
+      const deliveryMode = draft.deliveryMode ?? (draft.chatSummary?.trim() ? "summary" : remote?.deliveryMode);
       const res = await archiver.archiveEditionDraft(draft, {
         cutoffAt: remote?.manifest.windowEnd,
-        deliveryMode: remote?.deliveryMode,
+        deliveryMode,
         deliveryStatus: remote?.deliveryStatus,
         publishedAt: remote?.publishedAt
       });
@@ -237,10 +239,24 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
           draftSha256: res.contentSha256,
           preferenceRevision: draft.preferenceRevision,
           archiveStatus: "archived",
+          deliveryMode,
           finalizedAt: draft.finalizedAt
         });
       }
-      if (remote && remote.deliveryStatus !== "delivered") ready.add(id);
+      if (remote && remote.deliveryStatus !== "delivered") {
+        ready.add(id);
+        summaryUpdates.set(
+          id,
+          draft.chatSummary?.trim()
+            ? {
+                editionId: id,
+                revision: draft.revision,
+                hash: res.contentSha256,
+                chatSummary: draft.chatSummary.trim()
+              }
+            : null
+        );
+      }
     } catch (error) {
       if (!options.onDraftFailure) throw error;
       blocked.add(id);
@@ -286,6 +302,13 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   // 只有全部步骤成功后才消费队列。本地模式保留待上报的定稿。
   if (!options.skipRemote) {
     // 手动 sync 和自动归档都先记录交接，再移除暂存稿。只有 process 可以发送。
+    for (const [id, summaryRecord] of summaryUpdates.entries()) {
+      if (summaryRecord) {
+        await queue.write("summary-" + id, summaryRecord);
+      } else {
+        await queue.remove("summary-" + id);
+      }
+    }
     for (const id of ready) await queue.write("ready-" + id, id);
     for (const record of staged) {
       if (!blocked.has(record.draft.editionId)) await staging.acknowledgeDraft(record);

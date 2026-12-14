@@ -6,8 +6,10 @@ import { z } from "zod";
 import { loadMcpConfig, NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import { editorialSections, type EditionId } from "@orca-newsroom/contracts";
 import {
+  buildReportLinks,
   compareRankingSnapshots,
   chatCopy,
+  formatChatSummaryWithLinks,
   Handoff,
   type PendingWork,
   parseEditionId,
@@ -31,11 +33,14 @@ export const READONLY_TOOL_NAMES = [
   "get_report",
   "get_event_timeline",
   "get_evidence",
-  "get_pending_work"
+  "get_pending_work",
+  "get_edition_draft_status"
 ] as const;
 
 export const CONTROLLED_HANDOFF_TOOL_NAMES = [
   "stage_edition_draft",
+  "write_edition_section",
+  "finalize_edition_draft",
   "propose_action",
   "stage_breaking_decision"
 ] as const;
@@ -536,68 +541,224 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     }
   );
 
+  const eventUpdateSchema = z.object({
+    eventId: z.string().min(1),
+    title: z.string().min(1),
+    primaryTopic: z.string().min(1),
+    state: z.enum(["待核实", "已确认", "跟进中", "已落地", "已归档", "已终止", "已证伪"]),
+    summary: z.string().min(1),
+    evidenceUrls: z.array(z.string().url())
+  });
+
+  const stageCompleteDraft = async (params: {
+    editionId: EditionId;
+    revision: number;
+    preferenceRevision: string;
+    markdown: string;
+    chatSummary?: string;
+    eventUpdates: Array<z.infer<typeof eventUpdateSchema>>;
+    completeMarker: true;
+  }) => {
+    const hash = sha256Hex(params.markdown);
+    const edition = config || context.serverClient || process.env["NEWSROOM_SERVER_URL"]
+      ? await client.getEdition(params.editionId) : undefined;
+    const latest = await staging.getLatestStagedDraft(params.editionId);
+    if ((edition && (edition.draftRevision > params.revision ||
+        (edition.draftRevision === params.revision && edition.draftSha256 && edition.draftSha256 !== hash))) ||
+        (latest && (latest.draft.revision > params.revision ||
+        (latest.draft.revision === params.revision && latest.draft.contentSha256 !== hash)))) {
+      return { conflict: true as const };
+    }
+    const finalSummary = params.chatSummary?.trim()
+      ? formatChatSummaryWithLinks(params.chatSummary, params.editionId, vaultRoot)
+      : undefined;
+    const deliveryMode: "full" | "summary" = finalSummary ? "summary" : "full";
+    const record = await staging.stageEditionDraft({
+      editionId: params.editionId,
+      revision: params.revision,
+      finalizedAt: new Date().toISOString(),
+      preferenceRevision: params.preferenceRevision,
+      markdown: params.markdown,
+      contentSha256: hash,
+      chatSummary: finalSummary,
+      deliveryMode,
+      eventUpdates: params.eventUpdates,
+      completeMarker: params.completeMarker
+    });
+    const batch = await handoff.read<EditionId[]>("backfill");
+    const draft = record.draft;
+    const shouldEmitChat = isChat && edition?.deliveryStatus !== "delivered" && !batch?.includes(draft.editionId);
+    const chatOutput = !shouldEmitChat
+      ? null
+      : deliveryMode === "summary" && draft.chatSummary
+        ? draft.chatSummary
+        : chatCopy(draft.markdown, draft.editionId + " r" + draft.revision);
+    return {
+      conflict: false as const,
+      record,
+      chatOutput,
+      deliveryMode,
+      reportLinks: buildReportLinks(params.editionId, vaultRoot)
+    };
+  };
+
   // 13. stage_edition_draft (controlled handoff; never writes directly to Obsidian)
   server.registerTool(
     "stage_edition_draft",
     {
       description:
-        "受控暂存：提交当期（YYYY-MM-DD-AM|PM）完整定稿至仓库外受保护 Staging，交由 newsroom-archive 校验落盘与记账。不可指定任意文件路径。",
+        "受控暂存：一次性提交当期（YYYY-MM-DD-AM|PM）完整定稿至仓库外受保护 Staging，交由 newsroom-archive 校验落盘与记账。若提供 chat_summary，则聊天输出摘要与完整报告链接。长报告优先使用 write_edition_section + finalize_edition_draft 分批成稿。",
       inputSchema: {
         edition_id: z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/),
         revision: z.number().int().min(1).default(1),
         preference_revision: z.string().default("topics-1/preferences-1"),
         markdown: z.string().min(1),
+        chat_summary: z.string().trim().min(1).optional(),
         complete_marker: z.literal(true),
-        event_updates: z
-          .array(
-            z.object({
-              eventId: z.string().min(1),
-              title: z.string().min(1),
-              primaryTopic: z.string().min(1),
-              state: z.enum(["待核实", "已确认", "跟进中", "已落地", "已归档", "已终止", "已证伪"]),
-              summary: z.string().min(1),
-              evidenceUrls: z.array(z.string().url())
-            })
-          )
-          .default([])
+        event_updates: z.array(eventUpdateSchema).default([])
+      }
+    },
+    async (args) => {
+      try {
+        const res = await stageCompleteDraft({
+          editionId: args.edition_id as EditionId,
+          revision: args.revision,
+          preferenceRevision: args.preference_revision,
+          markdown: args.markdown,
+          chatSummary: args.chat_summary,
+          eventUpdates: args.event_updates,
+          completeMarker: args.complete_marker
+        });
+        if (res.conflict) {
+          return errJson("revision_conflict", "请核对已归档和暂存稿，修订时递增版本号");
+        }
+        return okJson({
+          status: "staged",
+          deliveryMode: res.deliveryMode,
+          chatCopy: res.chatOutput,
+          reportLinks: res.reportLinks,
+          stagedId: res.record.stagedId,
+          editionId: res.record.draft.editionId,
+          contentSha256: res.record.draft.contentSha256,
+          note: "完整定稿已写入受保护 Staging，等待 newsroom-archive 校验归档至 Obsidian。"
+        });
+      } catch (err) {
+        return errJson("stage_draft_failed", err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  // 13b. get_edition_draft_status (readonly inspection of incremental draft sections)
+  server.registerTool(
+    "get_edition_draft_status",
+    {
+      description: "只读：查看当期分章节暂存草稿的已写板块清单、顺序与字数统计，用于断点续写或定稿前核查。",
+      inputSchema: {
+        edition_id: z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/),
+        revision: z.number().int().min(1).default(1)
+      }
+    },
+    async ({ edition_id, revision }) => {
+      try {
+        const status = await staging.getInProgressDraftStatus(edition_id as EditionId, revision);
+        return okJson({
+          editionId: edition_id,
+          revision,
+          exists: Boolean(status),
+          draft: status
+        });
+      } catch (err) {
+        return errJson("draft_status_failed", err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  // 13c. write_edition_section (incremental section staging for rich long-form reports)
+  server.registerTool(
+    "write_edition_section",
+    {
+      description:
+        "受控分批写稿：按板块向受保护暂存工作区写入或覆盖单个章节的完整 Markdown（支持多次调用分批展开，突破单次输出上限），可附带该章节的 event_updates。全部板块写完后调用 finalize_edition_draft 组装定稿。",
+      inputSchema: {
+        edition_id: z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/),
+        revision: z.number().int().min(1).default(1),
+        section_key: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i),
+        order: z.number().int().min(1).max(999),
+        title: z.string().trim().min(1).optional(),
+        markdown: z.string().trim().min(1),
+        event_updates: z.array(eventUpdateSchema).default([])
+      }
+    },
+    async (args) => {
+      try {
+        const summary = await staging.upsertDraftSection({
+          editionId: args.edition_id as EditionId,
+          revision: args.revision,
+          sectionKey: args.section_key,
+          order: args.order,
+          title: args.title,
+          markdown: args.markdown,
+          eventUpdates: args.event_updates
+        });
+        return okJson({
+          status: "section_saved",
+          sectionKey: args.section_key,
+          order: args.order,
+          draft: summary
+        });
+      } catch (err) {
+        return errJson("write_section_failed", err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  // 13d. finalize_edition_draft (assemble sections + chat summary with automatic Obsidian & local links)
+  server.registerTool(
+    "finalize_edition_draft",
+    {
+      description:
+        "受控定稿交接：按 order 顺序合并当期通过 write_edition_section 写入的全部章节为完整 Obsidian 报告，绑定 1,500–2,500 字的聊天摘要 chat_summary（自动拼接 Obsidian 打开链接与本地路径），校验版本后交由 newsroom-archive 落盘。",
+      inputSchema: {
+        edition_id: z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/),
+        revision: z.number().int().min(1).default(1),
+        preference_revision: z.string().default("topics-1/preferences-1"),
+        chat_summary: z.string().trim().min(1),
+        complete_marker: z.literal(true),
+        event_updates: z.array(eventUpdateSchema).default([])
       }
     },
     async (args) => {
       try {
         const editionId = args.edition_id as EditionId;
-        const hash = sha256Hex(args.markdown);
-        const edition = config || context.serverClient || process.env["NEWSROOM_SERVER_URL"]
-          ? await client.getEdition(editionId) : undefined;
-        const latest = await staging.getLatestStagedDraft(editionId);
-        if ((edition && (edition.draftRevision > args.revision ||
-            (edition.draftRevision === args.revision && edition.draftSha256 && edition.draftSha256 !== hash))) ||
-            (latest && (latest.draft.revision > args.revision ||
-            (latest.draft.revision === args.revision && latest.draft.contentSha256 !== hash)))) {
-          return errJson("revision_conflict", "请核对已归档和暂存稿，修订时递增版本号");
-        }
-        const record = await staging.stageEditionDraft({
+        const assembled = await staging.assembleInProgressDraft(editionId, args.revision, args.event_updates);
+        const res = await stageCompleteDraft({
           editionId,
           revision: args.revision,
-          finalizedAt: new Date().toISOString(),
           preferenceRevision: args.preference_revision,
-          markdown: args.markdown,
-          contentSha256: hash,
-          eventUpdates: args.event_updates,
+          markdown: assembled.markdown,
+          chatSummary: args.chat_summary,
+          eventUpdates: assembled.eventUpdates,
           completeMarker: args.complete_marker
         });
-        const batch = await handoff.read<EditionId[]>("backfill");
-        const draft = record.draft;
+        if (res.conflict) {
+          return errJson("revision_conflict", "请核对已归档和暂存稿，修订时递增版本号");
+        }
+        await staging.clearInProgressDraft(editionId, args.revision);
         return okJson({
           status: "staged",
-          chatCopy: isChat && edition?.deliveryStatus !== "delivered" && !batch?.includes(draft.editionId)
-            ? chatCopy(draft.markdown, draft.editionId + " r" + draft.revision) : null,
-          stagedId: record.stagedId,
-          editionId: record.draft.editionId,
-          contentSha256: record.draft.contentSha256,
-          note: "完整定稿已写入受保护 Staging，等待 newsroom-archive 校验归档至 Obsidian。"
+          deliveryMode: res.deliveryMode,
+          chatCopy: res.chatOutput,
+          reportLinks: res.reportLinks,
+          sectionCount: assembled.sections.length,
+          markdownLength: assembled.markdown.length,
+          summaryLength: res.record.draft.chatSummary?.length ?? 0,
+          stagedId: res.record.stagedId,
+          editionId: res.record.draft.editionId,
+          contentSha256: res.record.draft.contentSha256,
+          note: "全部章节已合并定稿并写入受保护 Staging，等待 newsroom-archive 校验归档至 Obsidian。请将非空 chatCopy 作为独立消息原样输出到 Home Chat。"
         });
       } catch (err) {
-        return errJson("stage_draft_failed", err instanceof Error ? err.message : String(err));
+        return errJson("finalize_draft_failed", err instanceof Error ? err.message : String(err));
       }
     }
   );

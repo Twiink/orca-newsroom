@@ -207,8 +207,8 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
     try {
       const listed = await client.listTools();
       const toolNames = listed.tools.map((t) => t.name).sort();
-      expect(READONLY_TOOL_NAMES).toHaveLength(13);
-      expect(CONTROLLED_HANDOFF_TOOL_NAMES).toHaveLength(3);
+      expect(READONLY_TOOL_NAMES).toHaveLength(14);
+      expect(CONTROLLED_HANDOFF_TOOL_NAMES).toHaveLength(5);
       expect(toolNames).toEqual([...ALL_MCP_TOOL_NAMES].sort());
 
       // 1. Read watchlist including personal notes
@@ -276,6 +276,67 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
         }
       });
       expect((prop2.content as Array<{ text: string }>)[0]!.text).toContain('"deduplicated": true');
+
+      // 6. Incremental section drafting + finalize_edition_draft returns summary chatCopy with Obsidian & local links
+      const sec1 = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-15-AM",
+          revision: 1,
+          section_key: "dev_ai",
+          order: 20,
+          title: "开发与 AI",
+          markdown: "## 开发与 AI\n\n详尽分析内容。"
+        }
+      });
+      expect(sec1.isError).toBeFalsy();
+
+      const sec2 = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-15-AM",
+          revision: 1,
+          section_key: "header",
+          order: 10,
+          title: "导读",
+          markdown: "# 全球开发者早报 · 12 月 15 日\n\n## 今日导读\n\n核心概览。"
+        }
+      });
+      expect(sec2.isError).toBeFalsy();
+
+      const statusRes = await client.callTool({
+        name: "get_edition_draft_status",
+        arguments: { edition_id: "2026-12-15-AM", revision: 1 }
+      });
+      const statusBody = JSON.parse((statusRes.content as Array<{ text: string }>)[0]!.text);
+      expect(statusBody.exists).toBe(true);
+      expect(statusBody.draft.sections.map((s: { sectionKey: string }) => s.sectionKey)).toEqual([
+        "header",
+        "dev_ai"
+      ]);
+
+      const finalRes = await client.callTool({
+        name: "finalize_edition_draft",
+        arguments: {
+          edition_id: "2026-12-15-AM",
+          revision: 1,
+          chat_summary: "# 全球开发者早报 · 12 月 15 日\n\n## 今日必看\n\n- 核心摘要条目。",
+          complete_marker: true
+        }
+      });
+      expect(finalRes.isError).toBeFalsy();
+      const finalBody = JSON.parse((finalRes.content as Array<{ text: string }>)[0]!.text);
+      expect(finalBody.status).toBe("staged");
+      expect(finalBody.deliveryMode).toBe("summary");
+      expect(finalBody.sectionCount).toBe(2);
+      expect(finalBody.chatCopy).toContain("核心摘要条目");
+      expect(finalBody.chatCopy).toContain("obsidian://open?vault=");
+      expect(finalBody.chatCopy).toContain("2026-12-15 日报.md");
+      expect(finalBody.chatCopy).not.toContain("2026-12-15-AM r1");
+      // Vault still untouched by MCP
+      await expect(
+        fs.access(path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 日报.md"))
+      ).rejects.toThrow();
     } finally {
       await client.close();
       await server.close();

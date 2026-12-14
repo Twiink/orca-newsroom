@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { EditionId } from "@orca-newsroom/contracts";
-import { sha256Hex } from "./edition.js";
+import { parseEditionId, sha256Hex } from "./edition.js";
 
 export type BreakingDecision = {
   candidateKey: string;
@@ -16,6 +16,61 @@ export type BreakingDecision = {
 export interface PendingWork {
   missing: EditionId[];
   chat: string[];
+}
+
+export interface SummaryHandoffRecord {
+  editionId: EditionId;
+  revision: number;
+  hash: string;
+  chatSummary: string;
+}
+
+export interface ReportLinks {
+  label: string;
+  relativePath: string;
+  filePath: string | null;
+  obsidianUri: string | null;
+}
+
+export function buildReportLinks(editionId: EditionId, vaultPath?: string): ReportLinks {
+  const parsed = parseEditionId(editionId);
+  const periodLabel = parsed.edition === "morning" ? "日报" : "晚报";
+  const label = `${parsed.date} ${periodLabel}`;
+  const relativePath = `01-每日资讯/${parsed.year}/${parsed.month}/${label}.md`;
+  if (!vaultPath) {
+    return { label, relativePath, filePath: null, obsidianUri: null };
+  }
+  const resolvedVault = path.resolve(vaultPath);
+  const vaultName = path.basename(resolvedVault);
+  const filePath = path.join(resolvedVault, relativePath);
+  const fileNoExt = relativePath.replace(/\.md$/, "");
+  const obsidianUri = `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(fileNoExt)}`;
+  return { label, relativePath, filePath, obsidianUri };
+}
+
+export function formatChatSummaryWithLinks(
+  summary: string,
+  editionId: EditionId,
+  vaultPath?: string
+): string {
+  const trimmed = summary.trim();
+  const links = buildReportLinks(editionId, vaultPath);
+  if (!links.obsidianUri && !links.filePath) {
+    return trimmed;
+  }
+  const hasObsidian = links.obsidianUri ? trimmed.includes(links.obsidianUri) : false;
+  const hasPath = links.filePath ? trimmed.includes(links.filePath) : false;
+  if (hasObsidian && hasPath) {
+    return trimmed;
+  }
+  const lines = ["---", "", "**阅读完整报告**"];
+  if (links.obsidianUri && !hasObsidian) {
+    lines.push(`- Obsidian 打开：[${links.label}](${links.obsidianUri})`);
+  }
+  if (links.filePath && !hasPath) {
+    lines.push(`- 本地路径：\`${links.filePath}\``);
+  }
+  return `${trimmed}\n\n${lines.join("\n")}`;
 }
 
 // MCP 只提交快讯核实结果，确认送达和写服务端账本均由归档进程执行。

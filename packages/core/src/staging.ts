@@ -1,13 +1,73 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ActionProposal, EditionDraftPayload, EditionId, ProposedActionKind } from "@orca-newsroom/contracts";
+import type {
+  ActionProposal,
+  EditionDraftPayload,
+  EditionDraftSection,
+  EditionEventUpdate,
+  EditionId,
+  ProposedActionKind
+} from "@orca-newsroom/contracts";
 import { parseEditionId, sha256Hex } from "./edition.js";
 
 export interface StagedDraftRecord {
   stagedId: string;
   stagedAt: string;
   draft: EditionDraftPayload;
+}
+
+export interface InProgressEditionDraft {
+  editionId: EditionId;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  sections: Record<string, EditionDraftSection>;
+}
+
+export interface InProgressDraftSummary {
+  editionId: EditionId;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  sectionCount: number;
+  totalChars: number;
+  eventUpdateCount: number;
+  sections: Array<{
+    sectionKey: string;
+    order: number;
+    title?: string;
+    chars: number;
+    eventUpdateCount: number;
+    updatedAt: string;
+  }>;
+}
+
+const SECTION_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
+function mergeEventUpdates(lists: EditionEventUpdate[][]): EditionEventUpdate[] {
+  const byId = new Map<string, EditionEventUpdate>();
+  for (const list of lists) {
+    for (const ev of list) {
+      const prev = byId.get(ev.eventId);
+      if (!prev) {
+        byId.set(ev.eventId, { ...ev, evidenceUrls: [...new Set(ev.evidenceUrls)] });
+      } else {
+        byId.set(ev.eventId, {
+          ...prev,
+          ...ev,
+          evidenceUrls: [...new Set([...prev.evidenceUrls, ...ev.evidenceUrls])]
+        });
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
+function sortSections(sections: Record<string, EditionDraftSection>): EditionDraftSection[] {
+  return Object.values(sections).sort(
+    (a, b) => a.order - b.order || a.sectionKey.localeCompare(b.sectionKey)
+  );
 }
 
 /**
@@ -17,16 +77,145 @@ export interface StagedDraftRecord {
  */
 export class StagingQueue {
   private readonly draftsDir: string;
+  private readonly inProgressDir: string;
   private readonly proposalsDir: string;
 
   constructor(private readonly dataDir: string) {
     this.draftsDir = path.join(dataDir, "staging", "drafts");
+    this.inProgressDir = path.join(dataDir, "staging", "in-progress");
     this.proposalsDir = path.join(dataDir, "staging", "proposals");
   }
 
   private async ensureDirs(): Promise<void> {
     await fs.mkdir(this.draftsDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(this.inProgressDir, { recursive: true, mode: 0o700 });
     await fs.mkdir(this.proposalsDir, { recursive: true, mode: 0o700 });
+  }
+
+  private inProgressPath(editionId: EditionId, revision: number): string {
+    parseEditionId(editionId);
+    if (!Number.isSafeInteger(revision) || revision < 1) {
+      throw new Error("Invalid draft revision");
+    }
+    return path.join(this.inProgressDir, `${editionId}-r${revision}.json`);
+  }
+
+  private async readInProgressRaw(editionId: EditionId, revision: number): Promise<InProgressEditionDraft | null> {
+    await this.ensureDirs();
+    const filePath = this.inProgressPath(editionId, revision);
+    try {
+      const raw = await fs.readFile(filePath, "utf8");
+      return JSON.parse(raw) as InProgressEditionDraft;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  private summarizeInProgress(state: InProgressEditionDraft): InProgressDraftSummary {
+    const ordered = sortSections(state.sections);
+    const mergedEvents = mergeEventUpdates(ordered.map((s) => s.eventUpdates));
+    return {
+      editionId: state.editionId,
+      revision: state.revision,
+      createdAt: state.createdAt,
+      updatedAt: state.updatedAt,
+      sectionCount: ordered.length,
+      totalChars: ordered.reduce((sum, s) => sum + s.markdown.length, 0),
+      eventUpdateCount: mergedEvents.length,
+      sections: ordered.map((s) => ({
+        sectionKey: s.sectionKey,
+        order: s.order,
+        title: s.title,
+        chars: s.markdown.length,
+        eventUpdateCount: s.eventUpdates.length,
+        updatedAt: s.updatedAt
+      }))
+    };
+  }
+
+  async upsertDraftSection(input: {
+    editionId: EditionId;
+    revision: number;
+    sectionKey: string;
+    order: number;
+    title?: string;
+    markdown: string;
+    eventUpdates?: EditionEventUpdate[];
+  }): Promise<InProgressDraftSummary> {
+    await this.ensureDirs();
+    parseEditionId(input.editionId);
+    if (!Number.isSafeInteger(input.revision) || input.revision < 1) {
+      throw new Error("Invalid draft revision");
+    }
+    if (!SECTION_KEY_PATTERN.test(input.sectionKey)) {
+      throw new Error("Invalid section_key: must match /^[a-z0-9][a-z0-9_-]{0,63}$/i");
+    }
+    if (!Number.isFinite(input.order)) {
+      throw new Error("Invalid section order");
+    }
+    const trimmed = input.markdown.trim();
+    if (!trimmed) {
+      throw new Error("Refused empty section markdown");
+    }
+
+    const now = new Date().toISOString();
+    const existing = await this.readInProgressRaw(input.editionId, input.revision);
+    const state: InProgressEditionDraft = existing ?? {
+      editionId: input.editionId,
+      revision: input.revision,
+      createdAt: now,
+      updatedAt: now,
+      sections: {}
+    };
+    state.updatedAt = now;
+    state.sections[input.sectionKey] = {
+      sectionKey: input.sectionKey,
+      order: input.order,
+      title: input.title?.trim() || undefined,
+      markdown: trimmed,
+      updatedAt: now,
+      eventUpdates: input.eventUpdates ?? []
+    };
+
+    const filePath = this.inProgressPath(input.editionId, input.revision);
+    const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
+    return this.summarizeInProgress(state);
+  }
+
+  async getInProgressDraftStatus(editionId: EditionId, revision = 1): Promise<InProgressDraftSummary | null> {
+    const state = await this.readInProgressRaw(editionId, revision);
+    return state ? this.summarizeInProgress(state) : null;
+  }
+
+  async assembleInProgressDraft(
+    editionId: EditionId,
+    revision: number,
+    extraEventUpdates: EditionEventUpdate[] = []
+  ): Promise<{
+    markdown: string;
+    eventUpdates: EditionEventUpdate[];
+    sections: EditionDraftSection[];
+  }> {
+    const state = await this.readInProgressRaw(editionId, revision);
+    if (!state) {
+      throw new Error(`No in-progress sections found for ${editionId} r${revision}`);
+    }
+    const ordered = sortSections(state.sections);
+    if (ordered.length === 0) {
+      throw new Error(`No in-progress sections found for ${editionId} r${revision}`);
+    }
+    const markdown = ordered.map((s) => s.markdown.trim()).join("\n\n");
+    const eventUpdates = mergeEventUpdates([...ordered.map((s) => s.eventUpdates), extraEventUpdates]);
+    return { markdown, eventUpdates, sections: ordered };
+  }
+
+  async clearInProgressDraft(editionId: EditionId, revision: number): Promise<void> {
+    await this.ensureDirs();
+    const filePath = this.inProgressPath(editionId, revision);
+    await fs.rm(filePath, { force: true });
   }
 
   async stageEditionDraft(draft: EditionDraftPayload): Promise<StagedDraftRecord> {

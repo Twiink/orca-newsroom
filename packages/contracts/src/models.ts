@@ -148,6 +148,24 @@ export interface EditionManifest {
   createdAt: string;
 }
 
+export interface EditionEventUpdate {
+  eventId: string;
+  title: string;
+  primaryTopic: string;
+  state: EventLifecycleState;
+  summary: string;
+  evidenceUrls: string[];
+}
+
+export interface EditionDraftSection {
+  sectionKey: string;
+  order: number;
+  title?: string;
+  markdown: string;
+  updatedAt: string;
+  eventUpdates: EditionEventUpdate[];
+}
+
 export interface EditionDraftPayload {
   editionId: EditionId;
   revision: number;
@@ -155,14 +173,9 @@ export interface EditionDraftPayload {
   preferenceRevision: string;
   markdown: string;
   contentSha256: string;
-  eventUpdates: Array<{
-    eventId: string;
-    title: string;
-    primaryTopic: string;
-    state: EventLifecycleState;
-    summary: string;
-    evidenceUrls: string[];
-  }>;
+  chatSummary?: string;
+  deliveryMode?: "full" | "summary";
+  eventUpdates: EditionEventUpdate[];
   completeMarker: true;
 }
 

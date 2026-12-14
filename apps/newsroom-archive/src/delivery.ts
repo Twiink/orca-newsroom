@@ -1,7 +1,8 @@
 import type { DeliveryChannel, EditionId } from "@orca-newsroom/contracts";
 import type { NewsroomServerClient, ServerEditionRecord } from "@orca-newsroom/client-sdk";
 import {
-  chatCopy, Handoff, segmentMarkdownForChannel, sha256Hex, type BreakingDecision
+  chatCopy, Handoff, segmentMarkdownForChannel, sha256Hex,
+  type BreakingDecision, type SummaryHandoffRecord
 } from "@orca-newsroom/core";
 import { formatBackfillSummaryMarkdown } from "./backfill.js";
 import { VaultArchiver } from "./vault.js";
@@ -12,6 +13,7 @@ interface Outgoing {
   editions: Array<{ id: EditionId; hash: string; revision: number }>;
   breaking?: BreakingDecision;
   backfill?: boolean;
+  omitFooter?: boolean;
   chatRequested?: boolean;
   markdown: string;
   reference: string;
@@ -63,13 +65,25 @@ export class DeliveryQueue {
     }
     if (missing.length || records.length === 0) return missing;
     const first = editions[0]!;
-    const summary = records.length > 1;
+    const multiSummary = records.length > 1;
+    const summaryHandoff = !multiSummary
+      ? await this.queue.read<SummaryHandoffRecord>("summary-" + first.id)
+      : undefined;
+    const hasSingleSummary = Boolean(
+      summaryHandoff &&
+      summaryHandoff.hash === first.hash &&
+      summaryHandoff.revision === first.revision &&
+      summaryHandoff.chatSummary.trim()
+    );
     const key = "out-" + sha256Hex(JSON.stringify(editions));
     if (!await this.queue.read(key)) {
+      const mode: "full" | "summary" = multiSummary || hasSingleSummary ? "summary" : "full";
+      const singleBody = hasSingleSummary ? summaryHandoff!.chatSummary.trim() : body;
       const item: Outgoing = {
-        channel: this.channel.id, editions, mode: summary ? "summary" : "full", next: 0, backfill,
-        markdown: summary ? formatBackfillSummaryMarkdown(records) : (backfill ? "补发 · " + first.id + "\n\n" : "") + body,
-        reference: summary ? "补报 " + key.slice(4, 16) : first.id + " r" + first.revision
+        channel: this.channel.id, editions, mode, next: 0, backfill,
+        omitFooter: hasSingleSummary && !backfill,
+        markdown: multiSummary ? formatBackfillSummaryMarkdown(records) : (backfill ? "补发 · " + first.id + "\n\n" : "") + singleBody,
+        reference: multiSummary ? "补报 " + key.slice(4, 16) : first.id + " r" + first.revision
       };
       await this.queue.write(key, item);
     }
@@ -132,7 +146,7 @@ export class DeliveryQueue {
     }
     if (!item.deliveredAt) {
       if (this.channel.hasAssistantMessage) {
-        const text = chatCopy(item.markdown, item.reference);
+        const text = item.omitFooter ? item.markdown.trim() : chatCopy(item.markdown, item.reference);
         if (!await this.channel.hasAssistantMessage(text)) {
           if (retryUnknown) {
             item.backfill = true;
@@ -195,6 +209,7 @@ export class DeliveryQueue {
     }
     for (const edition of item.editions) {
       await this.vault.recordDelivery(edition, item.mode, item.deliveredAt);
+      await this.queue.remove("summary-" + edition.id);
     }
     if (item.breaking) {
       const { candidateKey, eventId, factHash, summary, evidenceUrls } = item.breaking;

@@ -254,6 +254,59 @@ describe("Archive and acknowledged delivery", () => {
     expect((await store.listBriefs({ unsyncedOnly: true }))).toHaveLength(0);
   });
 
+  it("archives full multi-section report to Obsidian while verifying Orca Home Chat receipt against clean summary", async () => {
+    const fullMarkdown = "# 全球开发者早报 · 12 月 14 日\n\n## 开发与工程\n\n超详尽完整正文内容。";
+    const summaryText =
+      "# 全球开发者早报 · 12 月 14 日\n\n## 今日必看\n\n- 精炼摘要。\n\n---\n\n**阅读完整报告**\n- Obsidian 打开：[2026-12-14 日报](obsidian://open?vault=vault&file=01-%E6%AF%8F%E6%97%A5%E8%B5%84%E8%AE%AF%2F2026%2F12%2F2026-12-14%20%E6%97%A5%E6%8A%A5)";
+    await staging.stageEditionDraft({
+      editionId: AM,
+      revision: 1,
+      finalizedAt: new Date().toISOString(),
+      preferenceRevision: "topics-1/preferences-1",
+      markdown: fullMarkdown,
+      contentSha256: sha256Hex(fullMarkdown),
+      chatSummary: summaryText,
+      deliveryMode: "summary",
+      eventUpdates: [],
+      completeMarker: true
+    });
+
+    const entries: object[] = [];
+    channel = new OrcaChatChannel({
+      botName: "demo",
+      execFileImpl: async (_, args) => ({
+        stdout: JSON.stringify({
+          result: args[0] === "bot" ? { chats: [{ id: "h", home: true }] } : { entries }
+        }),
+        stderr: ""
+      })
+    });
+
+    // First process archives full report to Obsidian and waits for clean summary in Home Chat
+    const first = await processOnce();
+    expect(first.deliveries[0]?.status).toBe("awaiting_chat");
+    const archivedNote = await fs.readFile(
+      path.join(config.vault.path, "01-每日资讯/2026/12/2026-12-14 日报.md"),
+      "utf8"
+    );
+    expect(archivedNote).toContain("超详尽完整正文内容");
+    expect(archivedNote).toContain("delivery_mode: summary");
+    expect((await client.getEdition(AM)).deliveryStatus).toBe("pending");
+
+    // Once assistant posts clean summary (without "知讯 · ... r1" footer), receipt confirms delivered
+    entries.push({ kind: "message", role: "assistant", text: summaryText });
+    const second = await processOnce();
+    expect(second.appliedCount).toBe(1);
+    expect((await client.getEdition(AM)).deliveryStatus).toBe("delivered");
+    expect((await client.getEdition(AM)).deliveryMode).toBe("summary");
+    const deliveredNote = await fs.readFile(
+      path.join(config.vault.path, "01-每日资讯/2026/12/2026-12-14 日报.md"),
+      "utf8"
+    );
+    expect(deliveredNote).toContain("delivery_status: delivered");
+    expect(deliveredNote).toContain("超详尽完整正文内容");
+  });
+
   it("stops the old machine when a new primary claims the lease", async () => {
     await stage(AM);
     await client.claimPrimaryLease({ clientId: "B", hostname: "test", os: "linux" });
