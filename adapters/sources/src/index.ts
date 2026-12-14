@@ -4,8 +4,10 @@ export * from "./miniflux.js";
 export * from "./hacker-news.js";
 export * from "./newsnow.js";
 export * from "./dailyhot.js";
+export type { RankingBoardConfig } from "./ranking-feed.js";
 export * from "./follow-builders.js";
 export * from "./aihot.js";
+export * from "./official-cn.js";
 
 export class SourceRegistry {
   private readonly adapters = new Map<string, SourceAdapter>();

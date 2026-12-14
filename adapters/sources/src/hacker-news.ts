@@ -6,6 +6,7 @@ import type {
   SourceDescriptor
 } from "@orca-newsroom/contracts";
 import type { FetchLike } from "./miniflux.js";
+import { RANKING_FEED_TIMEOUT_MS } from "./ranking-feed.js";
 
 export interface HackerNewsAdapterOptions {
   baseUrl?: string;
@@ -51,7 +52,10 @@ export class HackerNewsSourceAdapter implements SourceAdapter {
       kind: "official_api",
       region: "global",
       language: "en",
-      enabled: true
+      enabled: true,
+      boardId,
+      boardKind: info.boardKind,
+      period: "realtime"
     }));
   }
 
@@ -81,7 +85,9 @@ export class HackerNewsSourceAdapter implements SourceAdapter {
     }
 
     try {
-      const idsRes = await this.fetchImpl(`${this.baseUrl}${info.endpoint}`);
+      const idsRes = await this.fetchImpl(`${this.baseUrl}${info.endpoint}`, {
+        signal: AbortSignal.timeout(RANKING_FEED_TIMEOUT_MS)
+      });
       if (!idsRes.ok) {
         throw new Error(`HN API ${info.endpoint} returned HTTP ${idsRes.status}`);
       }
@@ -98,7 +104,9 @@ export class HackerNewsSourceAdapter implements SourceAdapter {
           const itemId = targetIds[idx]!;
           const discussionUrl = `https://news.ycombinator.com/item?id=${itemId}`;
           try {
-            const itemRes = await this.fetchImpl(`${this.baseUrl}/v0/item/${itemId}.json`);
+            const itemRes = await this.fetchImpl(`${this.baseUrl}/v0/item/${itemId}.json`, {
+              signal: AbortSignal.timeout(RANKING_FEED_TIMEOUT_MS)
+            });
             if (!itemRes.ok) {
               throw new Error(`HTTP ${itemRes.status}`);
             }

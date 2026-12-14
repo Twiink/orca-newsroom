@@ -10,5 +10,5 @@
 
 1. 历史与个人沉淀问题：优先调用 `search_archive`、`get_report`、`get_event_timeline`、`get_watchlist`。
 2. 近期新闻与跨社区反馈：调用 `search_articles`、`get_article`、`get_briefs`、`get_evidence`。
-3. 榜单热度与连续上榜统计：调用 `get_ranking`、`compare_rankings`。
+3. 用户指定的榜单或话题：先通过 `list_sources` 查找榜种和 `boardId`，再按 `board_id` 读取快照。相同榜种的热度变化由 `compare_rankings` 核对。快讯、最新动态与精选列表只引用条目内容。
 4. 仅当用户在对话中**明确提出**收藏、保存专题研究、持续跟进某事件或修改长期阅读偏好时，才调用 `propose_action` 提交结构化提案，并向用户确认已进入独立核验队列。

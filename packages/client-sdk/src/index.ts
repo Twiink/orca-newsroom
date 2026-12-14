@@ -9,6 +9,9 @@ import type {
   DeliveryStatus,
   EditionId,
   EditionManifest,
+  EditorialCandidate,
+  EditorialSection,
+  EditorialStats,
   RankingBoardSnapshot,
   SourceDescriptor
 } from "@orca-newsroom/contracts";
@@ -115,6 +118,17 @@ export class NewsroomServerClient {
       "GET",
       `/api/v1/articles/${encodeURIComponent(adapter)}/${encodeURIComponent(externalId)}`
     );
+  }
+
+  async searchEditorial(params: {
+    editionId?: EditionId; since?: string; until?: string; section?: EditorialSection;
+    q?: string; sourceId?: string; limit?: number; offset?: number;
+  }): Promise<{ items: EditorialCandidate[]; total: number; preview: boolean; editionId?: EditionId; stats?: EditorialStats }> {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) query.set(key, String(value));
+    }
+    return await this.request("GET", `/api/v1/editorial?${query}`);
   }
 
   async getEdition(editionId: EditionId): Promise<ServerEditionRecord> {

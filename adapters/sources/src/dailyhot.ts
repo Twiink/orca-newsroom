@@ -6,14 +6,14 @@ import type {
   SourceDescriptor
 } from "@orca-newsroom/contracts";
 import type { FetchLike } from "./miniflux.js";
+import {
+  readRankingEntry,
+  readRankingSummary,
+  RANKING_FEED_TIMEOUT_MS,
+  type RankingBoardConfig
+} from "./ranking-feed.js";
 
-export interface DailyHotBoardConfig {
-  boardId: string;
-  boardName: string;
-  platform: string;
-  boardKind: string;
-  period: string;
-}
+export type DailyHotBoardConfig = RankingBoardConfig;
 
 export interface DailyHotAdapterOptions {
   baseUrl: string;
@@ -30,12 +30,12 @@ interface RawDailyHotResponse {
   total?: number;
   data?: Array<{
     id?: string | number;
-    title: string;
+    title?: string;
     desc?: string;
     url?: string;
     mobileUrl?: string;
     hot?: number | string;
-  }>;
+  } | null>;
 }
 
 export class DailyHotSourceAdapter implements SourceAdapter {
@@ -57,7 +57,10 @@ export class DailyHotSourceAdapter implements SourceAdapter {
       name: b.boardName,
       adapter: this.id,
       kind: "ranking",
-      enabled: true
+      enabled: true,
+      boardId: b.boardId,
+      boardKind: b.boardKind,
+      period: b.period
     }));
   }
 
@@ -65,7 +68,7 @@ export class DailyHotSourceAdapter implements SourceAdapter {
     boardId: string;
     editionId: EditionId;
   }): Promise<RankingBoardSnapshot> {
-    const cfg = this.boards.get(params.boardId) ?? {
+    const cfg: DailyHotBoardConfig = this.boards.get(params.boardId) ?? {
       boardId: params.boardId,
       boardName: params.boardId,
       platform: params.boardId,
@@ -76,15 +79,16 @@ export class DailyHotSourceAdapter implements SourceAdapter {
     const snapshotId = `ranking-${params.editionId.toLowerCase()}-dailyhot-${cfg.boardId}`;
 
     try {
-      const res = await this.fetchImpl(`${this.baseUrl}/${encodeURIComponent(cfg.boardId)}`, {
-        headers: { Accept: "application/json" }
+      const res = await this.fetchImpl(`${this.baseUrl}/${encodeURIComponent(cfg.upstreamId ?? cfg.boardId)}`, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(RANKING_FEED_TIMEOUT_MS)
       });
       if (!res.ok) {
         throw new Error(`DailyHotApi HTTP ${res.status}`);
       }
       const body = (await res.json()) as RawDailyHotResponse;
-      if (body.code && body.code !== 200) {
-        throw new Error(`DailyHotApi returned code ${body.code}`);
+      if (body?.code !== 200) {
+        throw new Error("DailyHotApi response did not report success");
       }
 
       let upstreamUpdatedAt: string | null = null;
@@ -95,24 +99,23 @@ export class DailyHotSourceAdapter implements SourceAdapter {
         }
       }
 
-      const items: RankingEntry[] = (body.data ?? []).map((item, idx) => {
-        const url = item.url ?? item.mobileUrl ?? "";
+      const items: RankingEntry[] = [];
+      for (const [idx, item] of (Array.isArray(body.data) ? body.data : []).entries()) {
+        const entry = readRankingEntry(item, idx);
+        if (!item || !entry) continue;
         const metricNum =
-          typeof item.hot === "number"
+          typeof item.hot === "number" && Number.isFinite(item.hot)
             ? item.hot
             : typeof item.hot === "string" && /^\d+$/.test(item.hot)
               ? Number(item.hot)
               : undefined;
-        return {
-          rank: idx + 1,
-          itemId: String(item.id ?? url),
-          title: item.title,
-          url,
-          summary: item.desc || undefined,
-          metricLabel: metricNum !== undefined ? "hot" : undefined,
-          metricValue: metricNum
-        };
-      });
+        items.push({
+          ...entry,
+          summary: readRankingSummary(item.desc),
+          ...(Number.isFinite(metricNum) ? { metricLabel: "hot", metricValue: metricNum } : {})
+        });
+      }
+      if (items.length === 0) throw new Error("DailyHotApi returned no usable entries");
 
       return {
         snapshotId,

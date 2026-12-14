@@ -1,5 +1,6 @@
 import {
   AihotSourceAdapter,
+  ChinaOfficialSourceAdapter,
   DailyHotSourceAdapter,
   FollowBuildersSourceAdapter,
   HackerNewsSourceAdapter,
@@ -8,6 +9,7 @@ import {
   SourceRegistry
 } from "@orca-newsroom/adapter-sources";
 import { buildServer } from "./app.js";
+import { dailyHotBoards, newsNowBoards } from "./ranking-boards.js";
 import { NewsroomScheduler } from "./scheduler.js";
 import { InMemoryLedgerStore, PostgresLedgerStore, type LedgerStore } from "./store/index.js";
 
@@ -16,7 +18,7 @@ export * from "./auth.js";
 export * from "./scheduler.js";
 export * from "./store/index.js";
 
-function buildRegistryFromEnv(): SourceRegistry {
+export function buildRegistryFromEnv(): SourceRegistry {
   const registry = new SourceRegistry();
 
   if (process.env["MINIFLUX_URL"] && process.env["MINIFLUX_API_KEY"]) {
@@ -36,15 +38,7 @@ function buildRegistryFromEnv(): SourceRegistry {
     registry.register(
       new NewsNowSourceAdapter({
         baseUrl: process.env["NEWSNOW_URL"],
-        boards: [
-          {
-            boardId: "github-trending-today",
-            boardName: "GitHub Trending",
-            platform: "github",
-            boardKind: "trending",
-            period: "daily"
-          }
-        ]
+        boards: newsNowBoards
       })
     );
   }
@@ -53,22 +47,7 @@ function buildRegistryFromEnv(): SourceRegistry {
     registry.register(
       new DailyHotSourceAdapter({
         baseUrl: process.env["DAILYHOT_URL"],
-        boards: [
-          {
-            boardId: "juejin",
-            boardName: "稀土掘金",
-            platform: "juejin",
-            boardKind: "hot",
-            period: "realtime"
-          },
-          {
-            boardId: "v2ex",
-            boardName: "V2EX",
-            platform: "v2ex",
-            boardKind: "hot",
-            period: "realtime"
-          }
-        ]
+        boards: dailyHotBoards
       })
     );
   }
@@ -79,6 +58,10 @@ function buildRegistryFromEnv(): SourceRegistry {
 
   if (process.env["NEWSROOM_AIHOT_ENABLED"] !== "false") {
     registry.register(new AihotSourceAdapter());
+  }
+
+  if (process.env["NEWSROOM_CN_SOURCES_ENABLED"] === "true") {
+    registry.register(new ChinaOfficialSourceAdapter());
   }
 
   return registry;

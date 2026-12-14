@@ -6,14 +6,14 @@ import type {
   SourceDescriptor
 } from "@orca-newsroom/contracts";
 import type { FetchLike } from "./miniflux.js";
+import {
+  readRankingEntry,
+  readRankingSummary,
+  RANKING_FEED_TIMEOUT_MS,
+  type RankingBoardConfig
+} from "./ranking-feed.js";
 
-export interface NewsNowBoardConfig {
-  boardId: string;
-  boardName: string;
-  platform: string;
-  boardKind: string;
-  period: string;
-}
+export type NewsNowBoardConfig = RankingBoardConfig;
 
 export interface NewsNowAdapterOptions {
   baseUrl: string;
@@ -27,10 +27,11 @@ interface RawNewsNowResponse {
   updatedTime?: number | string;
   items?: Array<{
     id?: string | number;
-    title: string;
-    url: string;
+    title?: string;
+    url?: string;
+    mobileUrl?: string;
     extra?: { info?: string; hover?: string };
-  }>;
+  } | null>;
 }
 
 export class NewsNowSourceAdapter implements SourceAdapter {
@@ -52,7 +53,10 @@ export class NewsNowSourceAdapter implements SourceAdapter {
       name: b.boardName,
       adapter: this.id,
       kind: "ranking",
-      enabled: true
+      enabled: true,
+      boardId: b.boardId,
+      boardKind: b.boardKind,
+      period: b.period
     }));
   }
 
@@ -60,7 +64,7 @@ export class NewsNowSourceAdapter implements SourceAdapter {
     boardId: string;
     editionId: EditionId;
   }): Promise<RankingBoardSnapshot> {
-    const cfg = this.boards.get(params.boardId) ?? {
+    const cfg: NewsNowBoardConfig = this.boards.get(params.boardId) ?? {
       boardId: params.boardId,
       boardName: params.boardId,
       platform: params.boardId,
@@ -71,33 +75,38 @@ export class NewsNowSourceAdapter implements SourceAdapter {
     const snapshotId = `ranking-${params.editionId.toLowerCase()}-newsnow-${cfg.boardId}`;
 
     try {
-      const res = await this.fetchImpl(`${this.baseUrl}/api/s?id=${encodeURIComponent(cfg.boardId)}`, {
-        headers: { Accept: "application/json" }
+      const res = await this.fetchImpl(`${this.baseUrl}/api/s?id=${encodeURIComponent(cfg.upstreamId ?? cfg.boardId)}`, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(RANKING_FEED_TIMEOUT_MS)
       });
       if (!res.ok) {
         throw new Error(`NewsNow HTTP ${res.status}`);
       }
       const data = (await res.json()) as RawNewsNowResponse;
-      const isCached = data.status === "cache" ? true : data.status === "success" ? false : null;
+      if (data?.status !== "success" && data?.status !== "cache") {
+        throw new Error("NewsNow response did not report success");
+      }
+      const isCached = data.status === "cache";
 
       // NewsNow 部分返回路径会把请求时间与缓存内容混用，这里仅在存在明确时间戳时转换并如实标注缓存状态
       let upstreamUpdatedAt: string | null = null;
-      if (typeof data.updatedTime === "number" && Number.isFinite(data.updatedTime)) {
-        upstreamUpdatedAt = new Date(data.updatedTime).toISOString();
-      } else if (typeof data.updatedTime === "string" && data.updatedTime.trim()) {
+      if (typeof data.updatedTime === "number" || (typeof data.updatedTime === "string" && data.updatedTime.trim())) {
         const parsed = new Date(data.updatedTime);
         if (!Number.isNaN(parsed.getTime())) {
           upstreamUpdatedAt = parsed.toISOString();
         }
       }
 
-      const items: RankingEntry[] = (data.items ?? []).map((item, index) => ({
-        rank: index + 1,
-        itemId: String(item.id ?? item.url),
-        title: item.title,
-        url: item.url,
-        summary: item.extra?.hover ?? item.extra?.info ?? undefined
-      }));
+      const items: RankingEntry[] = [];
+      for (const [index, item] of (Array.isArray(data.items) ? data.items : []).entries()) {
+        const entry = readRankingEntry(item, index);
+        if (!entry) continue;
+        items.push({
+          ...entry,
+          summary: readRankingSummary(item?.extra?.hover) ?? readRankingSummary(item?.extra?.info)
+        });
+      }
+      if (items.length === 0) throw new Error("NewsNow returned no usable entries");
 
       return {
         snapshotId,

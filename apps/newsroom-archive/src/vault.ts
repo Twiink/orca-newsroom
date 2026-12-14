@@ -10,6 +10,7 @@ import type {
 } from "@orca-newsroom/contracts";
 import {
   compareRankingSnapshots,
+  isRankedBoard,
   parseEditionId,
   parseMarkdownNote,
   resolveSafeVaultPath,
@@ -266,7 +267,8 @@ export class VaultArchiver {
         continue;
       }
 
-      const prevSnap = parsed.edition === "evening" ? prevByBoard.get(snap.boardId) : undefined;
+      const ranked = isRankedBoard(snap.boardKind);
+      const prevSnap = ranked && parsed.edition === "evening" ? prevByBoard.get(snap.boardId) : undefined;
       const comparison = prevSnap ? compareRankingSnapshots(prevSnap, snap) : null;
       const diffById = new Map((comparison?.diffs ?? []).map((d) => [d.itemId, d]));
 
@@ -289,10 +291,15 @@ export class VaultArchiver {
           );
         }
       } else {
-        lines.push("| 名次 | 条目 | 指标 |", "| ---: | --- | ---: |");
+        if (ranked) {
+          lines.push("| 名次 | 条目 | 指标 |", "| ---: | --- | ---: |");
+        } else {
+          lines.push("| 顺序 | 条目 |", "| ---: | --- |");
+        }
         for (const item of snap.items) {
           const safeTitle = item.title.replace(/\|/g, "\\|");
-          lines.push(`| ${item.rank} | [${safeTitle}](${item.url}) | ${item.metricValue ?? "—"} |`);
+          const row = `| ${item.rank} | [${safeTitle}](${item.url}) |`;
+          lines.push(ranked ? `${row} ${item.metricValue ?? "—"} |` : row);
         }
         if (comparison && !comparison.comparable) {
           lines.push("", `同口径对比不可用：${comparison.reason}`);

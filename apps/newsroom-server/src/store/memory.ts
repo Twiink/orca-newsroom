@@ -4,6 +4,7 @@ import type {
   ClientLease,
   EditionId,
   EditionManifest,
+  EditorialCandidate,
   RankingBoardSnapshot,
   SourceDescriptor
 } from "@orca-newsroom/contracts";
@@ -26,6 +27,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly cursors = new Map<string, string>();
   private readonly articles = new Map<string, ArticleCandidate & { revision: number }>();
   private readonly editions = new Map<EditionId, EditionRecord>();
+  private readonly indexes = new Map<EditionId, EditorialCandidate[]>();
   private readonly rankings = new Map<string, RankingBoardSnapshot>();
   private readonly briefs = new Map<string, BriefRecord>();
   private readonly breakingCandidates = new Map<string, BreakingCandidateRecord>();
@@ -99,6 +101,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       } else if (existing.contentHash !== item.contentHash) {
         this.articles.set(key, {
           ...item,
+          ingestedAt: existing.ingestedAt,
+          revisedAt: item.revisedAt ?? item.ingestedAt,
           isRevision: true,
           revision: existing.revision + 1
         });
@@ -115,15 +119,13 @@ export class InMemoryLedgerStore implements LedgerStore {
     const queryLower = params.query?.trim().toLowerCase();
     const filtered = [...this.articles.values()]
       .filter((item) => {
+        if (this.sources.get(item.sourceId)?.enabled === false) return false;
         if (params.sourceId && item.sourceId !== params.sourceId) {
           return false;
         }
-        if (params.since && item.ingestedAt < params.since) {
-          return false;
-        }
-        if (params.until && item.ingestedAt > params.until) {
-          return false;
-        }
+        const time = Date.parse((params.forEditorialIndex && item.revisedAt) || item.ingestedAt);
+        if (params.since && (params.forEditorialIndex ? time <= Date.parse(params.since) : time < Date.parse(params.since))) return false;
+        if (params.until && time > Date.parse(params.until)) return false;
         if (queryLower) {
           const hay = `${item.title} ${item.summary ?? ""} ${item.content ?? ""}`.toLowerCase();
           if (!hay.includes(queryLower)) {
@@ -135,6 +137,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       .sort((a, b) => b.ingestedAt.localeCompare(a.ingestedAt));
 
     const offset = params.offset ?? 0;
+    if (params.forEditorialIndex) return { items: filtered.map(({ content, ...row }) => row), total: filtered.length };
     const limit = params.limit ?? 50;
     return {
       items: filtered.slice(offset, offset + limit),
@@ -147,7 +150,11 @@ export class InMemoryLedgerStore implements LedgerStore {
     return hit ? { ...hit } : null;
   }
 
-  async saveEditionManifest(manifest: EditionManifest): Promise<EditionRecord> {
+  async getEditorialIndex(editionId: EditionId): Promise<EditorialCandidate[] | null> {
+    return structuredClone(this.indexes.get(editionId) ?? null);
+  }
+
+  async saveEditionManifest(manifest: EditionManifest, index?: EditorialCandidate[]): Promise<EditionRecord> {
     const existing = this.editions.get(manifest.editionId);
     const now = new Date().toISOString();
     const record: EditionRecord = existing
@@ -169,6 +176,8 @@ export class InMemoryLedgerStore implements LedgerStore {
           publishedAt: null,
           updatedAt: now
         };
+    if (index) this.indexes.set(manifest.editionId, structuredClone(index));
+    else this.indexes.delete(manifest.editionId);
     this.editions.set(manifest.editionId, record);
     return { ...record };
   }

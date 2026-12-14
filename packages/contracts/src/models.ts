@@ -45,7 +45,11 @@ export interface SourceDescriptor {
   kind: "rss" | "brief" | "ranking" | "builder_feed" | "official_api";
   region?: string;
   language?: string;
+  category?: string;
   enabled: boolean;
+  boardId?: string;
+  boardKind?: string;
+  period?: string;
   lastSuccessAt?: string | null;
   lastError?: string | null;
 }
@@ -64,8 +68,25 @@ export interface ArticleCandidate {
   summary?: string;
   content?: string;
   isRevision?: boolean;
+  revisedAt?: string;
   topics?: string[];
   entities?: string[];
+}
+
+export const editorialSections = [
+  "development", "ai", "infrastructure", "policy", "world", "business", "benefits", "leisure", "background"
+] as const;
+export type EditorialSection = typeof editorialSections[number];
+export interface EditorialCandidate extends ArticleCandidate {
+  section: EditorialSection;
+  freshness: "new" | "revision" | "date_only" | "undated" | "backfill";
+  evidence?: Array<Pick<ArticleCandidate, "id" | "sourceAdapter" | "sourceId" | "title" | "canonicalUrl" | "publishedAt" | "revisedAt">>;
+}
+
+export interface EditorialStats {
+  articleCount: number;
+  mergedCount: number;
+  sections: Partial<Record<EditorialSection, number>>;
 }
 
 export interface RankingEntry {
@@ -120,6 +141,7 @@ export interface EditionManifest {
   windowEnd: string;
   sourceCount: number;
   candidateCount: number;
+  editorial?: EditorialStats;
   briefIssueIds: string[];
   rankingSnapshotId?: string;
   missingSources: Array<{ sourceId: string; reason: string; lastSuccessAt?: string | null }>;

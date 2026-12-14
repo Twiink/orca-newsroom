@@ -32,7 +32,7 @@ const URGENT_SIGNAL_PATTERN =
   /(major\s+outage|service\s+disruption|widespread\s+outage|elevated\s+error|critical\s+vulnerability|zero-day|0-day|CVE-\d{4}-\d{4,}|emergency\s+patch|immediate\s+action|大范围中断|服务中断|高危漏洞|零日漏洞|紧急修复|立即处置|突发通告|紧急停服|立即退役)/i;
 
 const EXCLUDED_NOISE_PATTERN =
-  /(scheduled\s+maintenance|planned\s+maintenance|计划内维护|例行维护|娱乐|八卦|明星|融资|榜单冲高|热搜)/i;
+  /(scheduled\s+maintenance|planned\s+maintenance|计划内维护|例行维护|娱乐|八卦|明星|融资|榜单冲高|热搜|限时免费|限时促销|限时折扣|免费领取|邀请返利|抽奖送|优惠券|喜加一|giveaway|promo\s+code)/i;
 
 export interface BreakingEvaluationResult {
   qualified: boolean;

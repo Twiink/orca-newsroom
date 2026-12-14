@@ -7,6 +7,7 @@ import type {
   DeliveryStatus,
   EditionId,
   EditionManifest,
+  EditorialCandidate,
   RankingBoardSnapshot,
   SourceDescriptor
 } from "@orca-newsroom/contracts";
@@ -42,6 +43,8 @@ export interface ArticleSearchParams {
   until?: string;
   limit?: number;
   offset?: number;
+  /** 截稿时按入库或修订时间读取整窗元数据。正文仍由单篇接口核实。 */
+  forEditorialIndex?: boolean;
 }
 
 export interface EditionStateUpdate {
@@ -97,7 +100,8 @@ export interface LedgerStore {
   getArticle(sourceAdapter: string, externalId: string): Promise<ArticleCandidate | null>;
 
   // Editions
-  saveEditionManifest(manifest: EditionManifest): Promise<EditionRecord>;
+  saveEditionManifest(manifest: EditionManifest, index?: EditorialCandidate[]): Promise<EditionRecord>;
+  getEditorialIndex(editionId: EditionId): Promise<EditorialCandidate[] | null>;
   getEdition(editionId: EditionId): Promise<EditionRecord | null>;
   listEditions(limit?: number, before?: EditionId): Promise<EditionRecord[]>;
   updateEditionState(editionId: EditionId, patch: EditionStateUpdate): Promise<EditionRecord | null>;

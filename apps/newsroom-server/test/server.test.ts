@@ -80,6 +80,47 @@ describe("newsroom-server auth, leases, ledger & API", () => {
     await app.close();
   });
 
+  it("receives URL-only iDaily pushes via verified proxy and excludes connectivity probes", async () => {
+    const app = buildServer({ idailyWebhookEnabled: true, auth: { webhookToken: "test-webhook-token" } });
+    const url = "/api/v1/webhooks/idaily";
+    const headers = { "x-newsroom-webhook-token": "test-webhook-token", "x-newsroom-idaily-channel": "ai" };
+    try {
+      const unauthorized = await app.inject({ method: "POST", url, payload: { data: { text: "每日资讯" } } });
+      expect(unauthorized.statusCode).toBe(401);
+      const probe = await app.inject({ method: "POST", url, headers, payload: { event: "test", message: "连接检查" } });
+      expect(probe.statusCode).toBe(200);
+      expect(probe.json()).toEqual({ ok: true, accepted: false });
+      const invalid = await app.inject({ method: "POST", url, headers, payload: { ok: true } });
+      expect(invalid.statusCode).toBe(400);
+
+      const push = { data: { title: "人工智能简报", markdown: "这是简报正文。", issue_id: "upstream-issue",
+        published_at: "2026-12-14 08:00:00" } };
+      const first = await app.inject({ method: "POST", url, headers, payload: push });
+      expect(first.statusCode).toBe(200);
+      expect(first.json()).toMatchObject({ ok: true, issueId: "upstream-issue", revision: 1, created: true });
+      const repeated = await app.inject({ method: "POST", url, headers, payload: push });
+      expect(repeated.json()).toMatchObject({ created: false, issueId: "upstream-issue", revision: 1 });
+
+      const encoded = new URLSearchParams({ subject: "表单简报", content: "使用 UTF-8 表单编码的简报正文。" });
+      const form = await app.inject({ method: "POST", url,
+        headers: { ...headers, "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+        payload: encoded.toString() });
+      expect(form.statusCode).toBe(200);
+      const markdown = await app.inject({ method: "POST", url, headers: { ...headers, "content-type": "text/plain" },
+        payload: "# 当日简报\n\n段落正文。" });
+      expect(markdown.statusCode).toBe(200);
+      const briefs = await app.inject({ url: "/api/v1/briefs?source=iDaily&channel=人工智能" });
+      expect(briefs.json().count).toBe(3);
+      expect(briefs.json().briefs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ title: "人工智能简报", publishedAt: "2026-12-14T00:00:00.000Z" }),
+        expect.objectContaining({ title: "表单简报" }),
+        expect.objectContaining({ title: "当日简报", rawMarkdown: "# 当日简报\n\n段落正文。\n" })
+      ]));
+    } finally {
+      await app.close();
+    }
+  });
+
   it("supports single-active cold migration lease takeover & heartbeat conflict detection", async () => {
     const app = buildServer();
 

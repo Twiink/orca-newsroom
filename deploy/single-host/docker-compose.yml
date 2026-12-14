@@ -26,7 +26,9 @@ services:
     ports:
       - "127.0.0.1:${MINIFLUX_PORT:-8080}:8080"
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-newsroom}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB:-miniflux}?sslmode=disable
+      # 固定 Miniflux 的 search_path：数据库角色名与账本 schema 同名时，PostgreSQL 默认 "$user", public 会把
+      # Miniflux 自己的表建进 newsroom schema，这里强制它只用 public
+      DATABASE_URL: postgres://${POSTGRES_USER:-newsroom}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB:-miniflux}?sslmode=disable&options=-c%20search_path%3Dpublic
       RUN_MIGRATIONS: "1"
       CREATE_ADMIN: "1"
       ADMIN_USERNAME: ${MINIFLUX_ADMIN_USERNAME:-admin}
@@ -35,6 +37,8 @@ services:
       CLEANUP_ARCHIVE_READ_DAYS: "-1"
       CLEANUP_ARCHIVE_UNREAD_DAYS: "-1"
       POLLING_FREQUENCY: "15"
+      # 本机直连地址；若在其前面再加反向代理，改成对外访问地址
+      BASE_URL: ${MINIFLUX_BASE_URL:-http://127.0.0.1:8080}
 
   newsroom-server:
     build:
@@ -58,6 +62,7 @@ services:
       NEWSROOM_SYNC_TOKEN: ${NEWSROOM_SYNC_TOKEN:?NEWSROOM_SYNC_TOKEN is required}
       NEWSROOM_WEBHOOK_TOKEN: ${NEWSROOM_WEBHOOK_TOKEN:-}
       NEWSROOM_IDAILY_WEBHOOK_ENABLED: ${NEWSROOM_IDAILY_WEBHOOK_ENABLED:-false}
+      NEWSROOM_CN_SOURCES_ENABLED: ${NEWSROOM_CN_SOURCES_ENABLED:-false}
       MINIFLUX_URL: http://miniflux:8080
       MINIFLUX_API_KEY: ${MINIFLUX_API_KEY:-}
       NEWSNOW_URL: ${NEWSNOW_URL:-}

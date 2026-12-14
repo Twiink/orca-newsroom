@@ -157,6 +157,46 @@ describe("NewsNow & DailyHot adapters", () => {
     expect(snap.status).toBe("failed");
     expect(snap.errorReason).toContain("504");
   });
+
+  it("keeps distinct snapshot IDs and upstream positions when a DailyHot board uses an alias", async () => {
+    const adapter = new DailyHotSourceAdapter({
+      baseUrl: "http://dailyhot.local",
+      boards: [{
+        boardId: "hupu-main", upstreamId: "hupu", boardName: "虎扑主干道",
+        platform: "hupu", boardKind: "list", period: "realtime"
+      }],
+      fetchImpl: async (url, request) => {
+        expect(url).toBe("http://dailyhot.local/hupu");
+        expect(request?.signal).toBeInstanceOf(AbortSignal);
+        return jsonResponse({
+          code: 200,
+          data: [
+            { title: "No usable URL", url: "javascript:void(0)" },
+            { id: 2, title: "Valid topic", url: "", mobileUrl: "https://example.org/2" }
+          ]
+        });
+      }
+    });
+    const snapshot = await adapter.fetchRanking({ boardId: "hupu-main", editionId: "2026-12-13-AM" });
+    expect(snapshot).toMatchObject({
+      boardId: "hupu-main",
+      status: "ok",
+      items: [{ rank: 2, itemId: "2", title: "Valid topic", url: "https://example.org/2" }]
+    });
+  });
+
+  it("reports a success response with no usable entries as a failed NewsNow snapshot", async () => {
+    const adapter = new NewsNowSourceAdapter({
+      baseUrl: "http://newsnow.local",
+      boards: [],
+      fetchImpl: async () => jsonResponse({
+        status: "success",
+        items: [null, { title: "Invalid URL", url: "https://user@example.org/" }]
+      })
+    });
+    const snapshot = await adapter.fetchRanking({ boardId: "sample", editionId: "2026-12-13-AM" });
+    expect(snapshot).toMatchObject({ status: "failed", items: [] });
+  });
 });
 
 describe("FollowBuilders & AIHOT adapters", () => {

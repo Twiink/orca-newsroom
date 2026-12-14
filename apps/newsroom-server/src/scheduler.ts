@@ -6,6 +6,7 @@ import {
   parseEditionId
 } from "@orca-newsroom/core";
 import type { EditionRecord, LedgerStore } from "./store/index.js";
+import { readEditorialWindow } from "./editorial.js";
 
 export interface NewsroomSchedulerOptions {
   registry: SourceRegistry;
@@ -59,6 +60,8 @@ function extractBoardId(descriptorId: string, adapterId: string): string {
   const prefix = `${adapterId}:`;
   return descriptorId.startsWith(prefix) ? descriptorId.slice(prefix.length) : descriptorId;
 }
+
+const RANKING_CONCURRENCY_PER_ADAPTER = 4;
 
 /**
  * Server 端内置周期采集、早晚榜单采样与期次自动冻结调度器。
@@ -204,27 +207,30 @@ export class NewsroomScheduler {
     let captured = 0;
     let failed = 0;
 
-    for (const adapter of this.registry.list()) {
-      if (!adapter.fetchRanking) continue;
+    await Promise.all(this.registry.list().map(async (adapter) => {
+      const fetchRanking = adapter.fetchRanking?.bind(adapter);
+      if (!fetchRanking) return;
       let descriptors;
       try {
-        descriptors = await adapter.describe();
+        descriptors = (await adapter.describe()).filter((source) => source.enabled);
       } catch {
-        continue;
+        return;
       }
 
-      for (const desc of descriptors) {
-        if (!desc.enabled) continue;
-        const boardId = extractBoardId(desc.id, adapter.id);
-        const snapshot = await adapter.fetchRanking({ boardId, editionId });
-        await this.store.saveRankingSnapshot(snapshot);
-        if (snapshot.status === "ok") {
-          captured += 1;
-        } else {
-          failed += 1;
-        }
+      for (let i = 0; i < descriptors.length; i += RANKING_CONCURRENCY_PER_ADAPTER) {
+        const batch = descriptors.slice(i, i + RANKING_CONCURRENCY_PER_ADAPTER);
+        await Promise.all(batch.map(async (desc) => {
+          const boardId = desc.boardId ?? extractBoardId(desc.id, adapter.id);
+          const snapshot = await fetchRanking({ boardId, editionId });
+          await this.store.saveRankingSnapshot(snapshot);
+          if (snapshot.status === "ok") {
+            captured += 1;
+          } else {
+            failed += 1;
+          }
+        }));
       }
-    }
+    }));
 
     return { captured, failed };
   }
@@ -233,24 +239,24 @@ export class NewsroomScheduler {
     editionId: EditionId,
     window?: { windowStart: string; windowEnd: string }
   ): Promise<FreezeCycleSummary> {
+    const cutoff = this.nowImpl();
     const poll = await this.runPollOnce();
     const { captured, failed } = await this.captureAllRankings(editionId);
 
     const parsed = parseEditionId(editionId);
     const now = this.nowImpl();
-    const windowEnd = window?.windowEnd ?? now.toISOString();
+    const windowEnd = window?.windowEnd ?? cutoff.toISOString();
     const windowStart =
-      window?.windowStart ?? new Date(now.getTime() - 12 * 3600_000).toISOString();
+      window?.windowStart ?? new Date(cutoff.getTime() - 12 * 3600_000).toISOString();
 
-    const [articlesRes, briefs, rankings, sources] = await Promise.all([
-      this.store.searchArticles({ since: windowStart, until: windowEnd, limit: 1 }),
+    const [{ items, stats, sources }, briefs, rankings] = await Promise.all([
+      readEditorialWindow(this.store, windowStart, windowEnd),
       this.store.listBriefs({ limit: 100 }),
-      this.store.getRankingSnapshots({ editionId, limit: 100 }),
-      this.store.listSourceStates()
+      this.store.getRankingSnapshots({ editionId, limit: 100 })
     ]);
 
     const briefIssueIds = briefs
-      .filter((b) => b.receivedAt >= windowStart && b.receivedAt <= windowEnd)
+      .filter((b) => Date.parse(b.receivedAt) > Date.parse(windowStart) && Date.parse(b.receivedAt) <= Date.parse(windowEnd))
       .map((b) => b.issueId);
 
     const missingSources = [
@@ -278,14 +284,15 @@ export class NewsroomScheduler {
       windowStart,
       windowEnd,
       sourceCount: sources.filter((s) => s.enabled && !s.lastError).length,
-      candidateCount: articlesRes.total,
+      candidateCount: items.length,
+      editorial: stats,
       briefIssueIds,
       rankingSnapshotId: rankings.length > 0 ? `ranking-${editionId.toLowerCase()}` : undefined,
       missingSources,
       createdAt: now.toISOString()
     };
 
-    const edition = await this.store.saveEditionManifest(manifest);
+    const edition = await this.store.saveEditionManifest(manifest, items);
     return {
       editionId,
       poll,
@@ -325,7 +332,10 @@ export class NewsroomScheduler {
     }
 
     this.logger.info(`Cutoff reached for ${editionId}, capturing rankings and freezing edition`);
-    return await this.runFreezeEdition(editionId);
+    const end = Math.floor(now.getTime() / 60000) * 60000;
+    return await this.runFreezeEdition(editionId, {
+      windowStart: new Date(end - 12 * 3600_000).toISOString(), windowEnd: new Date(end).toISOString()
+    });
   }
 
   start(): void {

@@ -21,7 +21,9 @@ Commands:
   init [--vault <dir>] [--claim] [--restore]  初始化本机，可从 S3 恢复并接管租约
   sync [--edition <id>] [--local] [--verify]
                                   同步原件、归档定稿与事件、重建 FTS 并按配置执行 Git 或 S3 同步
-  bootstrap-orca [--apply]        预览（默认 dry-run）或执行 Orca Bot 工具绑定与早晚报/快讯日程创建
+  bootstrap-orca [--apply] [--mcp-command <cmd>] [--newsroom-cli <cmd>]
+                                  预览（默认 dry-run）或执行 Orca Bot 工具绑定与早晚报/快讯日程创建
+                                  两个命令参数用于让 Orca 启动的进程经包装脚本加载凭据环境变量
   proposals                       列出本地受保护队列中的待审个人指令提案
   verify-proposals                通过 Orca 原始用户消息独立核验并执行合法提案（自动拦截注入指令）
   approve <proposal_id>           人工批准并落盘指定提案（适用于非 Orca 通道或兜底确认）
@@ -112,9 +114,11 @@ async function main(argv: string[]): Promise<number> {
     const config = await loadNewsroomConfig(configPath);
     const mcpEntry = path.resolve(repoRoot, "apps/newsroom-mcp/dist/index.js");
     const cliEntry = path.resolve(repoRoot, "apps/newsroom-archive/dist/cli.js");
+    const customMcpCommand = getFlagValue(rest, "--mcp-command");
+    const customCliCommand = getFlagValue(rest, "--newsroom-cli");
     const plan = buildOrcaBootstrapPlan(config, {
-      mcpCommand: `${shellQuote(process.execPath)} ${shellQuote(mcpEntry)}`,
-      newsroomCliCommand: `${shellQuote(process.execPath)} ${shellQuote(cliEntry)}`,
+      mcpCommand: customMcpCommand ?? `${shellQuote(process.execPath)} ${shellQuote(mcpEntry)}`,
+      newsroomCliCommand: customCliCommand ?? `${shellQuote(process.execPath)} ${shellQuote(cliEntry)}`,
       configPath
     });
     const apply = rest.includes("--apply");

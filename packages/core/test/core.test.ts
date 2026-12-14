@@ -134,4 +134,10 @@ describe("ranking comparison", () => {
     expect(res.comparable).toBe(false);
     expect(res.reason).toContain("Snapshot unavailable");
   });
+
+  it.each(["latest", "list"])("does not compare the position of entries in %s feeds as ranks", (boardKind) => {
+    const am = baseSnapshot({ boardId: "v2ex-share", platform: "v2ex", boardKind });
+    const pm = { ...am, editionId: "2026-12-13-PM" } as const;
+    expect(compareRankingSnapshots(am, pm)).toMatchObject({ comparable: false, diffs: [] });
+  });
 });

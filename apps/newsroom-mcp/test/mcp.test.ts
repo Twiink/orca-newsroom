@@ -29,6 +29,50 @@ afterEach(async () => {
 });
 
 describe("newsroom-mcp tool contract & security boundaries", () => {
+  it("lists active feeds and distinguishes frozen headlines, preview evidence and full-text searches", async () => {
+    const requests: URL[] = [];
+    const serverClient = new NewsroomServerClient({
+      baseUrl: "https://example.invalid",
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        requests.push(url);
+        if (url.pathname.endsWith("/sources")) return Response.json({ sources: [
+          { id: "miniflux:9", enabled: false, kind: "rss" }, { id: "miniflux:208", enabled: true, kind: "rss" }
+        ] });
+        return Response.json({ total: 11, items: [{ id: "1", sourceId: "miniflux:208", sourceAdapter: "miniflux",
+          title: "Go update", freshness: "new", summary: "details", evidence: [{ id: "2" }] }] });
+      }
+    });
+    const server = createNewsroomMcpServer({ serverClient, dataDir: await makeTempDir("newsroom-mcp-edition-") });
+    const client = new Client({ name: "test-client", version: "0.1.0" });
+    const [left, right] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(right), client.connect(left)]);
+    const call = async (name: string, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBeFalsy();
+      return JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    };
+    try {
+      expect(await call("list_sources", { kind: "rss" })).toMatchObject({ count: 1, sources: [{ id: "miniflux:208" }] });
+      const page = await call("search_articles", { edition_id: "2026-12-14-PM", section: "development",
+        query: "Go", source_id: "miniflux:208", limit: 10, offset: 10, headlines_only: true });
+      expect(requests[1]?.pathname).toBe("/api/v1/editorial");
+      expect(Object.fromEntries(requests[1]!.searchParams)).toEqual({ editionId: "2026-12-14-PM", section: "development",
+        q: "Go", sourceId: "miniflux:208", limit: "10", offset: "10" });
+      expect(page).toEqual({ total: 11, items: [{ id: "1", sourceAdapter: "miniflux", sourceId: "miniflux:208",
+        title: "Go update", freshness: "new", evidenceCount: 1 }] });
+      const window = { since: "2026-12-14T08:45:00+08:00", until: "2026-12-14T20:45:00+08:00" };
+      expect((await call("search_articles", { editorial: true, ...window })).items[0].evidence).toHaveLength(1);
+      expect(requests[2]?.pathname).toBe("/api/v1/editorial");
+      expect(Object.fromEntries(requests[2]!.searchParams)).toEqual(window);
+      await call("search_articles", { query: "Go" });
+      expect(requests[3]?.pathname).toBe("/api/v1/articles");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("shares the CLI config, stages verified candidates and suppresses duplicate chat copies", async () => {
     const root = await makeTempDir("newsroom-mcp-config-");
     const configPath = path.join(root, "test.toml");

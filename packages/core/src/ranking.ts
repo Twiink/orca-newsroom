@@ -23,6 +23,10 @@ export interface RankingComparisonResult {
   diffs: RankingItemDiff[];
 }
 
+export function isRankedBoard(boardKind: string): boolean {
+  return boardKind !== "latest" && boardKind !== "list";
+}
+
 /**
  * 同口径比较两次榜单快照（如早间 vs 晚间）。
  * 仅在同平台、同榜种、同周期且两次采样均成功时给出升降；否则显式标记不可比原因。
@@ -48,6 +52,7 @@ export function compareRankingSnapshots(
   }
 
   if (
+    previous.boardId !== current.boardId ||
     previous.platform !== current.platform ||
     previous.boardKind !== current.boardKind ||
     previous.period !== current.period
@@ -55,7 +60,16 @@ export function compareRankingSnapshots(
     return {
       ...base,
       comparable: false,
-      reason: "Board platform, kind, or period mismatch",
+      reason: "Board ID, platform, kind, or period mismatch",
+      diffs: []
+    };
+  }
+
+  if (!isRankedBoard(current.boardKind)) {
+    return {
+      ...base,
+      comparable: false,
+      reason: "List order does not indicate rank",
       diffs: []
     };
   }

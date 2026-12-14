@@ -55,7 +55,7 @@ export function parseSimpleRssItems(xml: string): ParsedRssItem[] {
 
     let pubDate: string | null = null;
     if (pubDateRaw) {
-      const parsed = new Date(pubDateRaw);
+      const parsed = new Date(/^\d{13}$/.test(pubDateRaw) ? Number(pubDateRaw) : pubDateRaw);
       if (!Number.isNaN(parsed.getTime())) {
         pubDate = parsed.toISOString();
       }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { loadMcpConfig, NewsroomServerClient } from "@orca-newsroom/client-sdk";
-import type { EditionId } from "@orca-newsroom/contracts";
+import { editorialSections, type EditionId } from "@orca-newsroom/contracts";
 import {
   compareRankingSnapshots,
   chatCopy,
@@ -140,8 +140,7 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     async ({ kind }) => {
       try {
         const res = await client.listSources();
-        const sources =
-          kind && kind !== "all" ? res.sources.filter((s) => s.kind === kind) : res.sources;
+        const sources = res.sources.filter((s) => s.enabled && (!kind || kind === "all" || s.kind === kind));
         return okJson({ count: sources.length, sources });
       } catch (err) {
         return errJson("server_unavailable", err instanceof Error ? err.message : String(err));
@@ -198,8 +197,12 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
   server.registerTool(
     "search_articles",
     {
-      description: "只读：按关键词、信源或时间窗口检索普通文章、修订、Follow Builders 与 AI 聚合动态。",
+      description: "按 edition_id 和可选 section 分页读冻结选题、时效及证据。预览用 editorial=true 与 24 小时内的 since、until。省略选稿参数可全文检索启用源。",
       inputSchema: {
+        edition_id: z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/).optional(),
+        editorial: z.boolean().optional(),
+        headlines_only: z.boolean().optional().describe("选稿快速浏览，保留文章标识和时间，核实前再读详情"),
+        section: z.enum(editorialSections).optional(),
         query: z.string().optional(),
         source_id: z.string().optional(),
         since: z.string().optional(),
@@ -208,8 +211,18 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         offset: z.number().int().min(0).optional()
       }
     },
-    async ({ query, source_id, since, until, limit, offset }) => {
+    async ({ query, source_id, since, until, limit, offset, edition_id, editorial, section, headlines_only }) => {
       try {
+        if (edition_id || editorial || section || headlines_only) {
+          const result = await client.searchEditorial({
+            editionId: edition_id as EditionId | undefined, section, q: query, sourceId: source_id, since, until, limit, offset
+          });
+          if (!headlines_only) return okJson(result);
+          return okJson({ ...result, items: result.items.map((a) => ({
+            id: a.id, sourceId: a.sourceId, sourceAdapter: a.sourceAdapter, title: a.title,
+            publishedAt: a.publishedAt, freshness: a.freshness, evidenceCount: a.evidence?.length
+          })) });
+        }
         const res = await client.searchArticles({
           q: query,
           sourceId: source_id,

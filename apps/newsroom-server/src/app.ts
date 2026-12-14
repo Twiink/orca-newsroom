@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { SourceRegistry } from "@orca-newsroom/adapter-sources";
-import type { EditionId, EditionManifest } from "@orca-newsroom/contracts";
+import { editorialSections, type EditionId, type EditionManifest } from "@orca-newsroom/contracts";
 import {
   compareRankingSnapshots,
   evaluateBreakingCandidate,
@@ -9,6 +9,8 @@ import {
   sha256Hex
 } from "@orca-newsroom/core";
 import { createAuthGuard, type AuthTokensConfig } from "./auth.js";
+import { parseIdailyWebhook } from "./idaily.js";
+import { readEditorialWindow } from "./editorial.js";
 import { NewsroomScheduler } from "./scheduler.js";
 import { InMemoryLedgerStore, type LedgerStore } from "./store/index.js";
 
@@ -22,6 +24,17 @@ export interface BuildServerOptions {
 }
 
 const EDITION_ID_SCHEMA = z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/);
+const EditorialQuerySchema = z.object({
+  editionId: EDITION_ID_SCHEMA.optional(),
+  since: z.string().datetime({ offset: true }).optional(),
+  until: z.string().datetime({ offset: true }).optional(),
+  section: z.enum(editorialSections).optional(),
+  sourceId: z.string().optional(), q: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(30),
+  offset: z.coerce.number().int().min(0).default(0)
+}).refine((q) => q.editionId ? !q.since && !q.until : q.since && q.until &&
+  Date.parse(q.until) > Date.parse(q.since) && Date.parse(q.until) - Date.parse(q.since) <= 24 * 3600_000,
+  "Supply either editionId or a preview interval of at most 24 hours");
 
 const LeaseClaimSchema = z.object({
   clientId: z.string().min(1).max(128),
@@ -186,6 +199,21 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       return reply.code(404).send({ error: "not_found", message: "Article not found" });
     }
     return { article };
+  });
+
+  app.get("/api/v1/editorial", { preHandler: requireScope("read") }, async (request, reply) => {
+    const parsed = EditorialQuerySchema.safeParse(request.query);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_editorial_query", issues: parsed.error.issues });
+    const { editionId, since, until, section, sourceId, q, limit, offset } = parsed.data;
+    const preview = editionId ? null : await readEditorialWindow(store, since!, until!);
+    const rows = preview ? preview.items : await store.getEditorialIndex(editionId as EditionId);
+    if (!rows) return reply.code(404).send({ error: "editorial_index_unavailable" });
+    const term = q?.trim().toLowerCase();
+    const filtered = rows.filter((a) => (!section || a.section === section) &&
+      (!sourceId || a.sourceId === sourceId || a.evidence?.some((e) => e.sourceId === sourceId)) &&
+      (!term || [a.title, a.summary, ...(a.evidence ?? []).map((e) => e.title)].join(" ").toLowerCase().includes(term)));
+    return { items: filtered.slice(offset, offset + limit), total: filtered.length,
+      editionId, preview: !!preview, stats: preview?.stats };
   });
 
   app.get("/api/v1/editions", { preHandler: requireScope("read") }, async (request) => {
@@ -364,19 +392,14 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
     }
     const info = parseEditionId(parsed.data.editionId);
-    const [articlesRes, briefs, rankings, sources] = await Promise.all([
-      store.searchArticles({
-        since: parsed.data.windowStart,
-        until: parsed.data.windowEnd,
-        limit: 1
-      }),
+    const [{ items, stats, sources }, briefs, rankings] = await Promise.all([
+      readEditorialWindow(store, parsed.data.windowStart, parsed.data.windowEnd),
       store.listBriefs({ limit: 100 }),
-      store.getRankingSnapshots({ editionId: info.editionId, limit: 100 }),
-      store.listSourceStates()
+      store.getRankingSnapshots({ editionId: info.editionId, limit: 100 })
     ]);
 
     const windowBriefIds = briefs
-      .filter((b) => b.receivedAt >= parsed.data.windowStart && b.receivedAt <= parsed.data.windowEnd)
+      .filter((b) => Date.parse(b.receivedAt) > Date.parse(parsed.data.windowStart) && Date.parse(b.receivedAt) <= Date.parse(parsed.data.windowEnd))
       .map((b) => b.issueId);
 
     const missingSources = [
@@ -404,14 +427,15 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       windowStart: parsed.data.windowStart,
       windowEnd: parsed.data.windowEnd,
       sourceCount: sources.filter((s) => s.enabled && !s.lastError).length,
-      candidateCount: articlesRes.total,
+      candidateCount: items.length,
+      editorial: stats,
       briefIssueIds: windowBriefIds,
       rankingSnapshotId: rankings.length > 0 ? `ranking-${info.editionId.toLowerCase()}` : undefined,
       missingSources,
       createdAt: new Date().toISOString()
     };
 
-    const record = await store.saveEditionManifest(manifest);
+    const record = await store.saveEditionManifest(manifest, items);
     return reply.code(200).send(record);
   });
 
@@ -529,36 +553,57 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
     return await scheduler.runFreezeEdition(parsed.data.editionId as EditionId, window);
   });
 
-  // --- Optional isolated Webhook Receiver (iDaily) ---
+  app.register(async function idailyWebhook(receiver) {
+    receiver.addContentTypeParser(["text/markdown", "text/html", "application/octet-stream"],
+      { parseAs: "string" }, (_request, body, done) => done(null, body));
+    receiver.addContentTypeParser("application/x-www-form-urlencoded",
+      { parseAs: "string" }, (_request, body, done) => {
+        done(null, Object.fromEntries(new URLSearchParams(body.toString())));
+      });
 
-  app.post("/api/v1/webhooks/idaily", { preHandler: requireScope("webhook") }, async (request, reply) => {
-    if (!idailyEnabled) {
-      return reply.code(404).send({ error: "adapter_disabled", message: "iDaily webhook is disabled" });
-    }
-    const parsed = IdailyWebhookSchema.safeParse(request.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: "validation_error", issues: parsed.error.issues });
-    }
-    const receivedAt = new Date().toISOString();
-    const rawMarkdown = `# ${parsed.data.title}\n\n${parsed.data.content}\n`;
-    const contentHash = sha256Hex(rawMarkdown);
-    const issueId =
-      parsed.data.issueId ??
-      `idaily-${parsed.data.channel}-${receivedAt.slice(0, 10).replace(/-/g, "")}-${contentHash.slice(0, 8)}`;
+    receiver.post("/api/v1/webhooks/idaily", { onRequest: requireScope("webhook") }, async (request, reply) => {
+      if (!idailyEnabled) {
+        return reply.code(404).send({ error: "adapter_disabled", message: "iDaily webhook is disabled" });
+      }
+      const proxyChannel = request.headers["x-newsroom-idaily-channel"];
+      const viaUrl = proxyChannel === "ai";
+      const parsed = viaUrl ? parseIdailyWebhook(request.body, "人工智能") : undefined;
+      if (parsed?.kind === "probe") return reply.code(200).send({ ok: true, accepted: false });
+      if (parsed?.kind === "invalid") {
+        return reply.code(400).send({ error: "invalid_idaily_payload", message: "iDaily brief content is missing" });
+      }
 
-    const res = await store.saveBrief({
-      source: "iDaily",
-      channel: parsed.data.channel,
-      issueId,
-      revision: 1,
-      title: parsed.data.title,
-      publishedAt: parsed.data.publishedAt ?? null,
-      receivedAt,
-      contentHash,
-      rawMarkdown,
-      tags: ["资料/原始简报", "来源/iDaily"]
+      const validated = IdailyWebhookSchema.safeParse(parsed?.kind === "brief" ? parsed.brief : request.body);
+      if (!validated.success) {
+        return reply.code(400).send({ error: "validation_error", issues: validated.error.issues });
+      }
+
+      const { title, content, channel, publishedAt } = validated.data;
+      const receivedAt = new Date().toISOString();
+      const rawMarkdown = content.startsWith(`# ${title}\n`) && viaUrl
+        ? `${content}\n`
+        : `# ${title}\n\n${content}\n`;
+      const contentHash = sha256Hex(rawMarkdown);
+      const issueId = validated.data.issueId ?? (viaUrl
+        ? `idaily-${contentHash.slice(0, 24)}`
+        : `idaily-${channel}-${receivedAt.slice(0, 10).replace(/-/g, "")}-${contentHash.slice(0, 8)}`);
+
+      const res = await store.saveBrief({
+        source: "iDaily",
+        channel,
+        issueId,
+        revision: 1,
+        title,
+        publishedAt: publishedAt ?? null,
+        receivedAt,
+        contentHash,
+        rawMarkdown,
+        tags: ["资料/原始简报", "来源/iDaily"]
+      });
+      return reply.code(200).send({
+        ok: true, created: res.created, issueId: res.record.issueId, revision: res.record.revision
+      });
     });
-    return reply.code(200).send({ ok: true, created: res.created, issueId: res.record.issueId, revision: res.record.revision });
   });
 
   return app;

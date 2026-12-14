@@ -33,7 +33,7 @@ interface RawMinifluxEntry {
   published_at?: string;
   created_at?: string;
   content?: string;
-  feed?: { id: number; title: string };
+  feed?: Pick<RawMinifluxFeed, "id" | "title" | "disabled">;
 }
 
 export class MinifluxSourceAdapter implements SourceAdapter {
@@ -72,6 +72,7 @@ export class MinifluxSourceAdapter implements SourceAdapter {
       name: feed.title,
       adapter: this.id,
       kind: "rss",
+      category: feed.category?.title,
       enabled: !feed.disabled,
       lastSuccessAt: feed.checked_at ?? null,
       lastError: feed.parsing_error_message?.trim() ? feed.parsing_error_message.trim() : null
@@ -115,7 +116,13 @@ export class MinifluxSourceAdapter implements SourceAdapter {
       );
       recent = result.entries.filter((entry) => entry.id <= Number(params.cursor));
     }
-    for (const entry of [...page, ...recent]) {
+    const entries = [...page, ...recent];
+    // 旧版接口可能省略内嵌的订阅状态。整页均停用时仍按原始 ID 推进游标。
+    const disabled = entries.some((e) => e.feed?.disabled === undefined)
+      ? new Set((await this.describe()).filter((f) => !f.enabled).map((f) => f.id))
+      : undefined;
+    for (const entry of entries) {
+      if (entry.feed?.disabled || disabled?.has(`miniflux:${entry.feed_id}`)) continue;
       let canonicalUrl = entry.url;
       try {
         canonicalUrl = normalizeExternalUrl(entry.url);

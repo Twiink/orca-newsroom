@@ -11,6 +11,7 @@ import type {
   DeliveryStatus,
   EditionId,
   EditionManifest,
+  EditorialCandidate,
   RankingBoardSnapshot,
   ReadabilityScope,
   SourceDescriptor
@@ -27,6 +28,9 @@ import type {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.resolve(__dirname, "../../migrations");
+// 归档预检频繁枚举期次，无需反复读取整份候选快照。
+const EDITION_FIELDS = `edition_id, manifest_json, draft_revision, draft_sha256, preference_revision,
+  archive_status, delivery_status, delivery_mode, finalized_at, published_at, updated_at`;
 
 export class PostgresLedgerStore implements LedgerStore {
   private readonly pool: Pool;
@@ -144,14 +148,15 @@ export class PostgresLedgerStore implements LedgerStore {
   async upsertSourceState(descriptor: SourceDescriptor & { cursor?: string | null }): Promise<void> {
     await this.pool.query(
       `insert into newsroom.source_states (
-         source_id, adapter, kind, name, region, language, enabled, cursor, last_success_at, last_error, updated_at
-       ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+         source_id, adapter, kind, name, region, language, enabled, cursor, last_success_at, last_error, category, updated_at
+       ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
        on conflict (source_id) do update set
          adapter = excluded.adapter,
          kind = excluded.kind,
          name = excluded.name,
          region = excluded.region,
          language = excluded.language,
+         category = excluded.category,
          enabled = excluded.enabled,
          cursor = coalesce(excluded.cursor, newsroom.source_states.cursor),
          last_success_at = coalesce(excluded.last_success_at, newsroom.source_states.last_success_at),
@@ -168,14 +173,15 @@ export class PostgresLedgerStore implements LedgerStore {
         descriptor.enabled,
         descriptor.cursor ?? null,
         descriptor.lastSuccessAt ?? null,
-        descriptor.lastError ?? null
+        descriptor.lastError ?? null,
+        descriptor.category ?? null
       ]
     );
   }
 
   async listSourceStates(): Promise<SourceDescriptor[]> {
     const res = await this.pool.query(
-      `select source_id, adapter, kind, name, region, language, enabled, last_success_at, last_error
+      `select source_id, adapter, kind, name, region, language, category, enabled, last_success_at, last_error
        from newsroom.source_states
        order by source_id asc`
     );
@@ -186,6 +192,7 @@ export class PostgresLedgerStore implements LedgerStore {
       name: String(r.name),
       region: r.region ?? undefined,
       language: r.language ?? undefined,
+      category: r.category ?? undefined,
       enabled: Boolean(r.enabled),
       lastSuccessAt: r.last_success_at ? new Date(r.last_success_at).toISOString() : null,
       lastError: r.last_error ?? null
@@ -288,7 +295,7 @@ export class PostgresLedgerStore implements LedgerStore {
   }
 
   async searchArticles(params: ArticleSearchParams): Promise<{ items: ArticleCandidate[]; total: number }> {
-    const conditions: string[] = [];
+    const conditions = ["not exists (select 1 from newsroom.source_states s where s.source_id = articles.source_id and not s.enabled)"];
     const values: unknown[] = [];
 
     if (params.sourceId) {
@@ -297,11 +304,15 @@ export class PostgresLedgerStore implements LedgerStore {
     }
     if (params.since) {
       values.push(params.since);
-      conditions.push(`ingested_at >= $${values.length}`);
+      const start = `$${values.length}`;
+      conditions.push(params.forEditorialIndex
+        ? `(ingested_at > ${start} or (revision > 1 and updated_at > ${start}))`
+        : `ingested_at >= ${start}`);
     }
     if (params.until) {
       values.push(params.until);
       conditions.push(`ingested_at <= $${values.length}`);
+      if (params.forEditorialIndex) conditions.push(`(revision = 1 or updated_at <= $${values.length})`);
     }
     if (params.query?.trim()) {
       values.push(`%${params.query.trim()}%`);
@@ -310,19 +321,17 @@ export class PostgresLedgerStore implements LedgerStore {
     }
 
     const whereClause = conditions.length > 0 ? `where ${conditions.join(" and ")}` : "";
-    const countRes = await this.pool.query<{ total: string }>(
+    const countRes = params.forEditorialIndex ? undefined : await this.pool.query<{ total: string }>(
       `select count(*)::text as total from newsroom.articles ${whereClause}`,
       values
     );
-    const total = Number(countRes.rows[0]?.total ?? 0);
-
-    const limit = params.limit ?? 50;
+    const limit = params.forEditorialIndex ? null : params.limit ?? 50;
     const offset = params.offset ?? 0;
     values.push(limit, offset);
     const rowsRes = await this.pool.query(
       `select external_id, source_id, source_adapter, title, canonical_url, author,
-              published_at, ingested_at, content_hash, readability, summary, content,
-              revision, topics, entities
+              published_at, ingested_at, content_hash, readability, summary, ${params.forEditorialIndex ? "null as content" : "content"},
+              revision, updated_at, topics, entities
        from newsroom.articles
        ${whereClause}
        order by ingested_at desc, id desc
@@ -331,7 +340,7 @@ export class PostgresLedgerStore implements LedgerStore {
     );
 
     return {
-      total,
+      total: Number(countRes?.rows[0]?.total ?? rowsRes.rows.length),
       items: rowsRes.rows.map((r) => ({
         id: String(r.external_id),
         sourceId: String(r.source_id),
@@ -346,6 +355,7 @@ export class PostgresLedgerStore implements LedgerStore {
         summary: r.summary ?? undefined,
         content: r.content ?? undefined,
         isRevision: Number(r.revision) > 1,
+        revisedAt: Number(r.revision) > 1 ? new Date(r.updated_at).toISOString() : undefined,
         topics: Array.isArray(r.topics) ? r.topics : [],
         entities: Array.isArray(r.entities) ? r.entities : []
       }))
@@ -356,7 +366,7 @@ export class PostgresLedgerStore implements LedgerStore {
     const res = await this.pool.query(
       `select external_id, source_id, source_adapter, title, canonical_url, author,
               published_at, ingested_at, content_hash, readability, summary, content,
-              revision, topics, entities
+              revision, updated_at, topics, entities
        from newsroom.articles
        where source_adapter = $1 and external_id = $2`,
       [sourceAdapter, externalId]
@@ -377,6 +387,7 @@ export class PostgresLedgerStore implements LedgerStore {
       summary: r.summary ?? undefined,
       content: r.content ?? undefined,
       isRevision: Number(r.revision) > 1,
+      revisedAt: Number(r.revision) > 1 ? new Date(r.updated_at).toISOString() : undefined,
       topics: Array.isArray(r.topics) ? r.topics : [],
       entities: Array.isArray(r.entities) ? r.entities : []
     };
@@ -398,17 +409,23 @@ export class PostgresLedgerStore implements LedgerStore {
     };
   }
 
-  async saveEditionManifest(manifest: EditionManifest): Promise<EditionRecord> {
+  async getEditorialIndex(editionId: EditionId): Promise<EditorialCandidate[] | null> {
+    const result = await this.pool.query("select editorial_index from newsroom.editions where edition_id = $1", [editionId]);
+    return result.rows[0]?.editorial_index ?? null;
+  }
+
+  async saveEditionManifest(manifest: EditionManifest, index?: EditorialCandidate[]): Promise<EditionRecord> {
     const res = await this.pool.query(
       `insert into newsroom.editions (
-         edition_id, edition_date, edition, timezone, window_start, window_end, manifest_json
-       ) values ($1, $2, $3, $4, $5, $6, $7)
+         edition_id, edition_date, edition, timezone, window_start, window_end, manifest_json, editorial_index
+       ) values ($1, $2, $3, $4, $5, $6, $7, $8)
        on conflict (edition_id) do update set
          window_start = excluded.window_start,
          window_end = excluded.window_end,
          manifest_json = excluded.manifest_json,
+         editorial_index = excluded.editorial_index,
          updated_at = now()
-       returning *`,
+       returning ${EDITION_FIELDS}`,
       [
         manifest.editionId,
         manifest.date,
@@ -416,14 +433,15 @@ export class PostgresLedgerStore implements LedgerStore {
         manifest.timezone,
         manifest.windowStart,
         manifest.windowEnd,
-        JSON.stringify(manifest)
+        JSON.stringify(manifest),
+        index ? JSON.stringify(index) : null
       ]
     );
     return this.mapEditionRow(res.rows[0]!);
   }
 
   async getEdition(editionId: EditionId): Promise<EditionRecord | null> {
-    const res = await this.pool.query("select * from newsroom.editions where edition_id = $1", [
+    const res = await this.pool.query(`select ${EDITION_FIELDS} from newsroom.editions where edition_id = $1`, [
       editionId
     ]);
     return res.rows[0] ? this.mapEditionRow(res.rows[0]) : null;
@@ -431,7 +449,7 @@ export class PostgresLedgerStore implements LedgerStore {
 
   async listEditions(limit = 30, before?: EditionId): Promise<EditionRecord[]> {
     const res = await this.pool.query(
-      "select * from newsroom.editions where ($2::text is null or edition_id < $2) order by edition_id desc limit $1",
+      `select ${EDITION_FIELDS} from newsroom.editions where ($2::text is null or edition_id < $2) order by edition_id desc limit $1`,
       [limit, before ?? null]
     );
     return res.rows.map((r) => this.mapEditionRow(r));
@@ -453,7 +471,7 @@ export class PostgresLedgerStore implements LedgerStore {
          published_at = coalesce($9, published_at),
          updated_at = now()
        where edition_id = $1
-       returning *`,
+       returning ${EDITION_FIELDS}`,
       [
         editionId,
         patch.draftRevision ?? null,
