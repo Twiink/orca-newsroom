@@ -1,5 +1,5 @@
-import { OrcaChatChannel } from "@orca-newsroom/adapter-channels";
-import { GitVaultSyncAdapter } from "@orca-newsroom/adapter-vault-sync";
+import { configuredChannel } from "./channels.js";
+import { createS3VaultSync, GitVaultSyncAdapter } from "@orca-newsroom/adapter-vault-sync";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import { loadNewsroomConfig, resolveDefaultConfigPath } from "./config.js";
 
@@ -28,24 +28,28 @@ export async function runDoctor(options: { configPath?: string } = {}): Promise<
   });
 
   const configPath = resolveDefaultConfigPath(options.configPath);
-  let botName = "知讯";
 
   try {
     const config = await loadNewsroomConfig(configPath);
-    botName = config.channel.orca?.botName ?? config.general.projectName;
     checks.push({
       name: "config",
       ok: true,
       details: `Loaded ${configPath} (timezone=${config.general.timezone}, vault=${config.vault.path})`
     });
 
-    const gitAdapter = new GitVaultSyncAdapter();
-    const gitHealth = await gitAdapter.healthCheck(config.vault.path);
-    checks.push({
-      name: "vault-git",
-      ok: gitHealth.ok,
-      details: gitHealth.details
-    });
+    try {
+      const adapter = config.vault.sync.adapter === "s3" ? createS3VaultSync() : new GitVaultSyncAdapter();
+      const result = await adapter.healthCheck(config.vault.path);
+      checks.push({ name: "vault-" + adapter.id, ok: result.ok, details: result.ok ? "已连接" : "请检查仓库配置与访问权限" });
+    } catch {
+      checks.push({ name: "vault-" + config.vault.sync.adapter, ok: false, details: "请检查仓库配置与访问权限" });
+    }
+    try {
+      const result = await configuredChannel(config).healthCheck();
+      checks.push({ name: config.channel.adapter, ok: result.ok, details: result.ok ? result.details : "检查通道配置" });
+    } catch {
+      checks.push({ name: config.channel.adapter, ok: false, details: "请检查通道环境变量" });
+    }
 
     try {
       const client = new NewsroomServerClient({
@@ -53,16 +57,21 @@ export async function runDoctor(options: { configPath?: string } = {}): Promise<
         token: process.env[config.server.readTokenEnv]
       });
       const srv = await client.healthCheck();
+      const { lease } = await client.getPrimaryLease();
+      checks.push({
+        name: "primary", ok: !lease || lease.clientId === config.client.clientId,
+        details: !lease ? "尚未声明主力机" : lease.clientId === config.client.clientId ? "本机" : "其他主机"
+      });
       checks.push({
         name: "server",
         ok: srv.ok,
-        details: `${config.server.baseUrl} reachable (${srv.service} ${srv.version})`
+        details: `${srv.service} ${srv.version} 可读取`
       });
-    } catch (err) {
+    } catch {
       checks.push({
         name: "server",
         ok: false,
-        details: `${config.server.baseUrl} unreachable: ${err instanceof Error ? err.message : String(err)}`
+        details: "请检查服务端地址与只读权限"
       });
     }
   } catch {
@@ -72,14 +81,6 @@ export async function runDoctor(options: { configPath?: string } = {}): Promise<
       details: `Config not found at ${configPath} (copy config/newsroom.example.toml or run newsroom init)`
     });
   }
-
-  const orcaChannel = new OrcaChatChannel({ botName });
-  const orcaHealth = await orcaChannel.healthCheck();
-  checks.push({
-    name: "orca-cli",
-    ok: orcaHealth.ok,
-    details: orcaHealth.details
-  });
 
   return checks;
 }

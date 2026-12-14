@@ -1,3 +1,5 @@
+export * from "./config.js";
+
 import type {
   ArchiveStatus,
   ArticleCandidate,
@@ -119,8 +121,9 @@ export class NewsroomServerClient {
     return await this.request("GET", `/api/v1/editions/${encodeURIComponent(editionId)}`);
   }
 
-  async listEditions(limit = 30): Promise<{ editions: ServerEditionRecord[]; count: number }> {
-    return await this.request("GET", `/api/v1/editions?limit=${limit}`);
+  async listEditions(limit = 30, before?: EditionId): Promise<{ editions: ServerEditionRecord[]; count: number }> {
+    const suffix = before ? `&before=${encodeURIComponent(before)}` : "";
+    return await this.request("GET", `/api/v1/editions?limit=${limit}${suffix}`);
   }
 
   async freezeEdition(input: {
@@ -214,5 +217,9 @@ export class NewsroomServerClient {
     evidenceUrls: string[];
   }): Promise<{ deduplicated: boolean }> {
     return await this.request("POST", "/api/v1/breaking/deliveries", input);
+  }
+
+  async dismissBreakingCandidate(candidateKey: string): Promise<{ ok: boolean }> {
+    return this.request("POST", "/api/v1/breaking/status", { candidateKey, status: "dismissed" });
   }
 }

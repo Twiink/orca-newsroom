@@ -192,6 +192,25 @@ export class PostgresLedgerStore implements LedgerStore {
     }));
   }
 
+  async getArticleCursor(adapter: string): Promise<string | undefined> {
+    const res = await this.pool.query<{ last_cursor: string }>(
+      "select last_cursor from newsroom.article_cursors where adapter = $1", [adapter]
+    );
+    return res.rows[0]?.last_cursor;
+  }
+
+  async saveArticleCursor(adapter: string, cursor: string): Promise<void> {
+    await this.pool.query(
+      `insert into newsroom.article_cursors (adapter, last_cursor) values ($1, $2)
+       on conflict (adapter) do update set last_cursor = excluded.last_cursor`,
+      [adapter, cursor]
+    );
+  }
+
+  async clearAdapterError(adapter: string): Promise<void> {
+    await this.pool.query("delete from newsroom.source_states where source_id = $1", [`${adapter}:adapter`]);
+  }
+
   async upsertArticles(
     articles: ArticleCandidate[]
   ): Promise<{ inserted: number; revised: number; unchanged: number }> {
@@ -306,7 +325,7 @@ export class PostgresLedgerStore implements LedgerStore {
               revision, topics, entities
        from newsroom.articles
        ${whereClause}
-       order by ingested_at desc
+       order by ingested_at desc, id desc
        limit $${values.length - 1} offset $${values.length}`,
       values
     );
@@ -410,10 +429,10 @@ export class PostgresLedgerStore implements LedgerStore {
     return res.rows[0] ? this.mapEditionRow(res.rows[0]) : null;
   }
 
-  async listEditions(limit = 30): Promise<EditionRecord[]> {
+  async listEditions(limit = 30, before?: EditionId): Promise<EditionRecord[]> {
     const res = await this.pool.query(
-      "select * from newsroom.editions order by edition_id desc limit $1",
-      [limit]
+      "select * from newsroom.editions where ($2::text is null or edition_id < $2) order by edition_id desc limit $1",
+      [limit, before ?? null]
     );
     return res.rows.map((r) => this.mapEditionRow(r));
   }

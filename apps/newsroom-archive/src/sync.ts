@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { GitVaultSyncAdapter } from "@orca-newsroom/adapter-vault-sync";
+import { createS3VaultSync, GitVaultSyncAdapter } from "@orca-newsroom/adapter-vault-sync";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId, NewsroomConfig, RankingBoardSnapshot } from "@orca-newsroom/contracts";
-import { StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
+import { Handoff, StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
+import { reservedEditions } from "./delivery.js";
 import { loadNewsroomConfig, saveNewsroomConfig } from "./config.js";
 import { EventTimelineManager } from "./events.js";
 import { VaultArchiver } from "./vault.js";
@@ -17,6 +18,7 @@ export interface InitWorkspaceOptions {
   vaultPath?: string;
   serverUrl?: string;
   claimLease?: boolean;
+  restore?: boolean;
 }
 
 export async function initWorkspace(options: InitWorkspaceOptions): Promise<{
@@ -29,7 +31,8 @@ export async function initWorkspace(options: InitWorkspaceOptions): Promise<{
   let config: NewsroomConfig;
   try {
     config = await loadNewsroomConfig(options.configPath);
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     config = await loadNewsroomConfig(options.exampleConfigPath);
   }
 
@@ -47,6 +50,10 @@ export async function initWorkspace(options: InitWorkspaceOptions): Promise<{
   await fs.mkdir(config.client.dataDir, { recursive: true, mode: 0o700 });
 
   const archiver = new VaultArchiver(config.vault.path);
+  if (options.restore) {
+    if (config.vault.sync.adapter !== "s3") throw new Error("--restore requires S3 sync");
+    await createS3VaultSync().pull(config.vault.path);
+  }
   await archiver.initializeVault(options.presetDir);
 
   const fts = new VaultFtsIndex(path.join(config.client.dataDir, "fts-cache.sqlite"));
@@ -88,15 +95,26 @@ export interface SyncWorkspaceOptions {
   editionId?: EditionId;
   skipRemote?: boolean;
   skipGitSync?: boolean;
+  onDraftFailure?: (id: EditionId) => void;
 }
 
 export interface SyncWorkspaceSummary {
   archivedBriefs: number;
   archivedRankings: number;
   archivedDrafts: number;
+  deferredEditions: EditionId[];
   indexedNotes: number;
   gitCommitted: boolean;
   gitPushed: boolean;
+  s3Uploaded: number;
+}
+
+export async function verifyPrimary(config: NewsroomConfig, client: NewsroomServerClient): Promise<void> {
+  const { lease } = await client.getPrimaryLease();
+  if (!lease) return;
+  if (lease.clientId !== config.client.clientId || !(await client.heartbeatLease(config.client.clientId)).ok) {
+    throw new Error("当前设备未持有主力机租约，已停止同步和投递");
+  }
 }
 
 export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<SyncWorkspaceSummary> {
@@ -118,7 +136,26 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   let archivedRankings = 0;
   let archivedDrafts = 0;
 
+  const queue = new Handoff(config.client.dataDir);
+  const reserved = await reservedEditions(queue);
+  const all = await staging.listStagedDrafts(options.editionId);
+  // 在途分段必须属于同一版本，上一版的回执处理完后再接收修订。
+  const deferredEditions = [...new Set(all.map((s) => s.draft.editionId).filter((id) => reserved.has(id)))];
+  const blocked = new Set<EditionId>();
+  const staged = all.filter((s) => !reserved.has(s.draft.editionId));
+  const latest = new Map<EditionId, (typeof staged)[number]>();
+  for (const item of staged) {
+    const previous = latest.get(item.draft.editionId);
+    if (previous?.draft.revision === item.draft.revision &&
+        previous.draft.contentSha256 !== item.draft.contentSha256) {
+      if (!options.onDraftFailure) throw new Error("Conflicting drafts for " + item.draft.editionId);
+      blocked.add(item.draft.editionId);
+      options.onDraftFailure(item.draft.editionId);
+    }
+    latest.set(item.draft.editionId, item);
+  }
   if (!options.skipRemote) {
+    await verifyPrimary(config, client);
     // 1. Sync unsynced raw briefs -> archive -> ack-sync
     const { briefs } = await client.listBriefs({ unsyncedOnly: true, limit: 100 });
     for (const brief of briefs) {
@@ -133,15 +170,15 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
     }
 
     // 2. Sync rankings for requested or latest edition
-    if (options.editionId) {
-      const { snapshots } = await client.getRankings({ editionId: options.editionId, limit: 100 });
+    for (const editionId of options.editionId ? [options.editionId] : latest.keys()) {
+      const { snapshots } = await client.getRankings({ editionId, limit: 100 });
       if (snapshots.length > 0) {
         let prevSnapshots: RankingBoardSnapshot[] = [];
-        if (options.editionId.endsWith("-PM")) {
-          const amEdition = `${options.editionId.slice(0, 10)}-AM` as EditionId;
+        if (editionId.endsWith("-PM")) {
+          const amEdition = `${editionId.slice(0, 10)}-AM` as EditionId;
           prevSnapshots = (await client.getRankings({ editionId: amEdition, limit: 100 })).snapshots;
         }
-        await archiver.archiveRankingEdition(options.editionId, snapshots, prevSnapshots);
+        await archiver.archiveRankingEdition(editionId, snapshots, prevSnapshots);
         archivedRankings += 1;
       }
     }
@@ -154,29 +191,51 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   }
 
   // 4. Archive validated staged drafts + update event timelines -> optionally update Server ledger
-  const stagedDrafts = await staging.listStagedDrafts();
-  for (const item of stagedDrafts) {
-    const res = await archiver.archiveEditionDraft(item.draft);
-    for (const ev of item.draft.eventUpdates) {
-      await events.upsertEventProgress({
-        ...ev,
-        editionId: item.draft.editionId,
-        occurredAt: item.draft.finalizedAt
+  const ready = new Set<EditionId>();
+  for (const { draft } of latest.values()) {
+    const id = draft.editionId;
+    if (blocked.has(id)) continue;
+    try {
+      const remote = options.skipRemote ? undefined : await client.getEdition(id);
+      if (remote && remote.draftRevision > draft.revision) continue;
+      if (remote?.draftRevision === draft.revision && remote.draftSha256 &&
+          remote.draftSha256 !== draft.contentSha256) {
+        throw new Error(`${id} 与服务端同一修订号的校验值冲突`);
+      }
+      const res = await archiver.archiveEditionDraft(draft, {
+        cutoffAt: remote?.manifest.windowEnd,
+        deliveryMode: remote?.deliveryMode,
+        deliveryStatus: remote?.deliveryStatus,
+        publishedAt: remote?.publishedAt
       });
-    }
-    archivedDrafts += 1;
-    if (!options.skipRemote) {
-      await client
-        .updateEditionState(item.draft.editionId, {
-          draftRevision: item.draft.revision,
+      if (res.stale) throw new Error(`${id} 的本机归档版本更高，已保留原件和暂存稿`);
+      if (res.changed) archivedDrafts++;
+      if (res.changed || (remote && (remote.archiveStatus !== "archived" ||
+          remote.draftSha256 !== res.contentSha256))) {
+        for (const ev of draft.eventUpdates) {
+          await events.upsertEventProgress({
+            ...ev, editionId: id, occurredAt: draft.finalizedAt
+          });
+        }
+      }
+      if (remote && (remote.archiveStatus !== "archived" || remote.draftSha256 !== res.contentSha256 ||
+          remote.draftRevision !== draft.revision)) {
+        if (!res.changed && !(await archiver.readReport(id))?.markdown) {
+          throw new Error(`${id} 正文无法校验，已保留原件和暂存稿`);
+        }
+        await client.updateEditionState(id, {
+          draftRevision: draft.revision,
           draftSha256: res.contentSha256,
-          preferenceRevision: item.draft.preferenceRevision,
+          preferenceRevision: draft.preferenceRevision,
           archiveStatus: "archived",
-          finalizedAt: item.draft.finalizedAt
-        })
-        .catch(() => {
-          // Edition manifest might not be frozen on server in local-only draft tests
+          finalizedAt: draft.finalizedAt
         });
+      }
+      if (remote && remote.deliveryStatus !== "delivered") ready.add(id);
+    } catch (error) {
+      if (!options.onDraftFailure) throw error;
+      blocked.add(id);
+      options.onDraftFailure(id);
     }
   }
 
@@ -192,7 +251,12 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   // 6. Optional Git sync
   let gitCommitted = false;
   let gitPushed = false;
-  if (!options.skipGitSync && config.vault.sync.adapter === "git") {
+  let s3Uploaded = 0;
+  if (!options.skipRemote && config.vault.sync.adapter === "s3") {
+    const synced = await createS3VaultSync().sync({ vaultRoot: config.vault.path, message: "同步知讯归档" });
+    s3Uploaded = synced.changedFiles.length;
+  }
+  if (!options.skipRemote && !options.skipGitSync && config.vault.sync.adapter === "git") {
     const git = new GitVaultSyncAdapter({
       remote: config.vault.sync.remote,
       branch: config.vault.sync.branch,
@@ -210,11 +274,22 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
     }
   }
 
+  // 只有全部步骤成功后才消费队列。本地模式保留待上报的定稿。
+  if (!options.skipRemote) {
+    // 手动 sync 和自动归档都先记录交接，再移除暂存稿。只有 process 可以发送。
+    for (const id of ready) await queue.write("ready-" + id, id);
+    for (const record of staged) {
+      if (!blocked.has(record.draft.editionId)) await staging.acknowledgeDraft(record);
+    }
+  }
+
   return {
     archivedBriefs,
     archivedRankings,
     archivedDrafts,
+    deferredEditions,
     indexedNotes,
+    s3Uploaded,
     gitCommitted,
     gitPushed
   };

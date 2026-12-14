@@ -63,7 +63,7 @@ export function formatBackfillSummaryMarkdown(orderedEditions: ServerEditionReco
   const lines: string[] = [
     `# 离线恢复补报汇总（共 ${orderedEditions.length} 期）`,
     "",
-    "本机离线期间 Server 端持续采集并冻结了以下期次。各期完整定稿均按原期次归档至 Obsidian，此处仅合并推送一次摘要（可按期次随时追问全文）：",
+    "离线期间的期次如下。可以按期次追问已归档的全文。",
     ""
   ];
 

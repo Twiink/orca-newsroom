@@ -14,6 +14,7 @@ morning_publish = "09:00"
 evening_precompile = "20:00"
 evening_cutoff = "20:45"
 evening_publish = "21:00"
+# 快讯预检也负责处理暂存、归档和投递回执
 breaking_check_cron = "*/2 * * * *"
 
 [server]
@@ -27,7 +28,7 @@ retention_days = 90
 [client]
 # 单活冷迁移标识；留空时由 newsroom init 自动生成
 client_id = ""
-# 本地纯可重建缓存与 Staging 目录（必须位于 Obsidian 仓库之外）
+# 仓库外数据目录。FTS 可重建，迁移前需处理完 staging 中的稿件、提案和在途回执
 data_dir = "~/.local/share/orca-newsroom"
 
 [vault]
@@ -37,6 +38,8 @@ unicode_normalization = "NFC"
 
 [vault.sync]
 # 支持 "git" | "s3"
+# S3 需要 NEWSROOM_S3_BUCKET 和 AWS SDK 可访问的凭据。恢复旧仓库用 init --restore
+# 可选 NEWSROOM_S3_ENDPOINT、NEWSROOM_S3_REGION、NEWSROOM_S3_PREFIX、NEWSROOM_S3_PATH_STYLE
 adapter = "git"
 auto_commit = true
 auto_push = true
@@ -45,11 +48,15 @@ branch = "main"
 
 [channel]
 # 支持 "orca-chat" | "telegram" | "feishu" | "webhook"
+# Telegram 使用 NEWSROOM_TELEGRAM_BOT_TOKEN、NEWSROOM_TELEGRAM_CHAT_ID
+# 飞书使用 NEWSROOM_FEISHU_WEBHOOK_URL
+# 通用 Webhook 使用 NEWSROOM_DELIVERY_WEBHOOK_URL，可选 NEWSROOM_DELIVERY_WEBHOOK_TOKEN
 adapter = "orca-chat"
 
 [channel.orca]
 bot_name = "知讯"
 agent = "codex"
+# orca-chat 依赖 Home Chat 回读，保持 chat
 runs_in = "chat"
 
 [sources]

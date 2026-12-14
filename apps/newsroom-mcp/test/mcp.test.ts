@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import { afterEach, describe, expect, it } from "vitest";
-import { stringifyMarkdownNote } from "@orca-newsroom/core";
+import { Handoff, stringifyMarkdownNote } from "@orca-newsroom/core";
 import {
   ALL_MCP_TOOL_NAMES,
   CONTROLLED_HANDOFF_TOOL_NAMES,
@@ -27,8 +28,44 @@ afterEach(async () => {
   }
 });
 
-describe("newsroom-mcp full 14-tool contract & security boundaries", () => {
-  it("registers all 14 tools, reads dedicated vault safely, blocks traversal, and stages without writing vault", async () => {
+describe("newsroom-mcp tool contract & security boundaries", () => {
+  it("shares the CLI config, stages verified candidates and suppresses duplicate chat copies", async () => {
+    const root = await makeTempDir("newsroom-mcp-config-");
+    const configPath = path.join(root, "test.toml");
+    await fs.writeFile(configPath, '[vault]\npath="vault"\n[client]\ndata_dir="data"\n[channel]\nadapter="webhook"\n');
+    await fs.mkdir(path.join(root, "vault/00-首页"), { recursive: true });
+    await fs.writeFile(path.join(root, "vault/00-首页/阅读偏好.md"), "关注开源");
+    const handoff = new Handoff(path.join(root, "data"));
+    await handoff.write("work", { missing: ["2026-12-13-AM"], chat: [] });
+    const serverClient = new NewsroomServerClient({
+      baseUrl: "https://example.invalid",
+      fetchImpl: async () => Response.json({ candidates: [{ candidateKey: "news", factHash: "hash" }] })
+    });
+    const server = createNewsroomMcpServer({ configPath, serverClient });
+    const client = new Client({ name: "test-client", version: "0.1.0" });
+    const [left, right] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(right), client.connect(left)]);
+    const call = async (name: string, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      return JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    };
+    try {
+      expect(JSON.stringify(await call("get_watchlist"))).toContain("关注开源");
+      expect(await call("get_pending_work")).toMatchObject({ missing: ["2026-12-13-AM"], candidates: [{ candidateKey: "news" }] });
+      const decision = { candidate_key: "news", action: "publish", summary: "已核实" };
+      expect((await call("stage_breaking_decision", decision)).error).toBe("missing_evidence");
+      expect(await call("stage_breaking_decision", {
+        ...decision, event_id: "ev-test", evidence_urls: ["https://example.org"]
+      })).toMatchObject({ status: "staged", chatCopy: null });
+      expect((await call("get_pending_work")).candidates).toEqual([]);
+      expect(await handoff.keys("decision-")).toHaveLength(1);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("registers all tools, reads dedicated vault safely, blocks traversal, and stages without writing vault", async () => {
     const vaultRoot = await makeTempDir("newsroom-mcp-vault-");
     const dataDir = await makeTempDir("newsroom-mcp-data-");
 
@@ -47,7 +84,10 @@ describe("newsroom-mcp full 14-tool contract & security boundaries", () => {
       stringifyMarkdownNote({ kind: "report", edition_id: "2026-12-13-AM" }, "# 日报\n\nNovaKit 提案详情。\n")
     );
 
-    const server = createNewsroomMcpServer({ vaultRoot, dataDir });
+    const serverClient = new NewsroomServerClient({
+      baseUrl: "https://example.invalid", fetchImpl: async () => Response.json({ draftRevision: 0 })
+    });
+    const server = createNewsroomMcpServer({ vaultRoot, dataDir, serverClient });
     const client = new Client({ name: "test-client", version: "0.1.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
@@ -56,8 +96,8 @@ describe("newsroom-mcp full 14-tool contract & security boundaries", () => {
     try {
       const listed = await client.listTools();
       const toolNames = listed.tools.map((t) => t.name).sort();
-      expect(READONLY_TOOL_NAMES).toHaveLength(12);
-      expect(CONTROLLED_HANDOFF_TOOL_NAMES).toHaveLength(2);
+      expect(READONLY_TOOL_NAMES).toHaveLength(13);
+      expect(CONTROLLED_HANDOFF_TOOL_NAMES).toHaveLength(3);
       expect(toolNames).toEqual([...ALL_MCP_TOOL_NAMES].sort());
 
       // 1. Read watchlist including personal notes

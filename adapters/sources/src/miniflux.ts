@@ -83,7 +83,8 @@ export class MinifluxSourceAdapter implements SourceAdapter {
     until?: string;
     cursor?: string;
     limit?: number;
-  }): Promise<{ items: ArticleCandidate[]; nextCursor?: string }> {
+    includeRecentRevisions?: boolean;
+  }): Promise<{ items: ArticleCandidate[]; nextCursor?: string; hasMore: boolean }> {
     const query = new URLSearchParams({
       order: "id",
       direction: "asc",
@@ -100,11 +101,21 @@ export class MinifluxSourceAdapter implements SourceAdapter {
     const nowIso = new Date().toISOString();
     const items: ArticleCandidate[] = [];
     let maxId: number | null = null;
-
-    for (const entry of data.entries ?? []) {
+    const page = data.entries;
+    for (const entry of page) {
       if (maxId === null || entry.id > maxId) {
         maxId = entry.id;
       }
+    }
+    // 只在每轮开始时复查最近一页。旧文修订与增量翻页分别计数，避免回退游标。
+    let recent: RawMinifluxEntry[] = [];
+    if (params.includeRecentRevisions && params.cursor) {
+      const result = await this.requestJson<{ entries: RawMinifluxEntry[] }>(
+        "/v1/entries?order=id&direction=desc&limit=100"
+      );
+      recent = result.entries.filter((entry) => entry.id <= Number(params.cursor));
+    }
+    for (const entry of [...page, ...recent]) {
       let canonicalUrl = entry.url;
       try {
         canonicalUrl = normalizeExternalUrl(entry.url);
@@ -131,6 +142,10 @@ export class MinifluxSourceAdapter implements SourceAdapter {
 
     return {
       items,
+      // 游标以原始页为准。过滤掉无法解析的链接也要继续翻页。
+      hasMore: page.length > 0 && (Number.isFinite(data.total)
+        ? data.total > page.length
+        : page.length === (params.limit ?? 100)),
       nextCursor: maxId !== null ? String(maxId) : params.cursor
     };
   }

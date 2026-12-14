@@ -89,7 +89,19 @@ export class ProposalExecutor {
         continue;
       }
 
-      const applied = await this.applyVerifiedProposal(proposal, `channel:${channel.id}`);
+      let verified = proposal;
+      if (proposal.action === "update_preference") {
+        const original = check.userMessageText?.trim();
+        const file = original && /^(?:请)?(?:修改|调整)关注主题[：:]/.test(original) ? "topics" : "preferences";
+        if (!original || (proposal.payload["file"] && proposal.payload["file"] !== file)) {
+          results.push({ proposalId: proposal.proposalId, action: proposal.action, executed: false,
+            status: "pending_verification", reason: "请手动确认偏好原文与目标文件" });
+          continue;
+        }
+        // 保存本人原句，避免模型提供的理由或改写反转偏好。
+        verified = { ...proposal, target: original, reason: undefined, payload: { file } };
+      }
+      const applied = await this.applyVerifiedProposal(verified, `channel:${channel.id}`);
       results.push(applied);
     }
 

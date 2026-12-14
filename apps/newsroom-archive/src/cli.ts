@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { OrcaChatChannel } from "@orca-newsroom/adapter-channels";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId } from "@orca-newsroom/contracts";
 import { StagingQueue } from "@orca-newsroom/core";
-import { planOfflineBackfill } from "./backfill.js";
-import { buildOrcaBootstrapPlan, runOrcaBootstrap } from "./bootstrap.js";
+import { listBackfill, processPending, withArchiveLock } from "./process.js";
+import { configuredChannel } from "./channels.js";
+import { buildOrcaBootstrapPlan, runOrcaBootstrap, shellQuote } from "./bootstrap.js";
 import { loadNewsroomConfig, resolveDefaultConfigPath } from "./config.js";
 import { runDoctor } from "./doctor.js";
 import { ProposalExecutor } from "./proposals.js";
-import { initWorkspace, syncWorkspace } from "./sync.js";
+import { initWorkspace, syncWorkspace, verifyPrimary } from "./sync.js";
 
 const HELP_TEXT = `newsroom - Orca Newsroom (知讯) CLI
 
@@ -18,16 +18,20 @@ Usage:
 
 Commands:
   doctor                          检查本机运行环境、配置、Server、Orca CLI 与 Vault 同步状态
-  init [--vault <dir>] [--claim]  初始化配置、专用 Obsidian 仓库骨架、本地 FTS 索引与单活租约
+  init [--vault <dir>] [--claim] [--restore]  初始化本机，可从 S3 恢复并接管租约
   sync [--edition <id>] [--local] [--verify]
-                                  同步 Server 原件、归档 Staging 定稿与事件、重建 FTS 并执行 Git 同步
+                                  同步原件、归档定稿与事件、重建 FTS 并按配置执行 Git 或 S3 同步
   bootstrap-orca [--apply]        预览（默认 dry-run）或执行 Orca Bot 工具绑定与早晚报/快讯日程创建
   proposals                       列出本地受保护队列中的待审个人指令提案
   verify-proposals                通过 Orca 原始用户消息独立核验并执行合法提案（自动拦截注入指令）
   approve <proposal_id>           人工批准并落盘指定提案（适用于非 Orca 通道或兜底确认）
   reject <proposal_id>            驳回指定待审提案
-  backfill [--apply]              查看离线积压期次的 B 方案补报计划，加 --apply 同步归档并回写账本
-  check-breaking                  供 Orca --precheck 使用的快讯候选检查，无候选返回非 0
+  backfill [--apply]              查看积压或启动补编与补报，核实送达后记账
+  process                         处理定稿、快讯和回执
+    --retry-unknown <key>         确认该段未送达后重试，或请求重新输出指定 Orca 消息
+    --confirm-sent <key>          已人工核实未知段送达，继续处理余下分段
+  check-primary                   核对当前主机租约
+  check-breaking [--process]      Orca 预检，可先处理归档、快讯与补报，需模型参与才返回 0
   version                         显示版本信息
   help                            显示帮助
 `;
@@ -61,7 +65,7 @@ async function main(argv: string[]): Promise<number> {
       const icon = item.ok ? "OK" : "WARN";
       process.stdout.write(`[${icon}] ${item.name}: ${item.details}\n`);
     }
-    return 0;
+    return checks.every((c) => c.ok) ? 0 : 1;
   }
 
   if (cmd === "init") {
@@ -71,7 +75,8 @@ async function main(argv: string[]): Promise<number> {
       presetDir: path.resolve(repoRoot, "presets/zh-dev"),
       vaultPath: getFlagValue(rest, "--vault"),
       serverUrl: getFlagValue(rest, "--server"),
-      claimLease: rest.includes("--claim")
+      claimLease: rest.includes("--claim"),
+      restore: rest.includes("--restore")
     });
     process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     return 0;
@@ -80,19 +85,17 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "sync") {
     const config = await loadNewsroomConfig(configPath);
     const editionId = getFlagValue(rest, "--edition") as EditionId | undefined;
-    const summary = await syncWorkspace({
+    const summary = await withArchiveLock(config.client.dataDir, () => syncWorkspace({
       config,
       editionId,
       skipRemote: rest.includes("--local"),
       skipGitSync: rest.includes("--no-git")
-    });
+    }));
     let verifiedProposals: unknown[] | undefined;
     if (rest.includes("--verify")) {
       const staging = new StagingQueue(config.client.dataDir);
       const executor = new ProposalExecutor(config.vault.path, staging);
-      const channel = new OrcaChatChannel({
-        botName: config.channel.orca?.botName ?? config.general.projectName
-      });
+      const channel = configuredChannel(config);
       verifiedProposals = await executor.verifyAndExecutePending(channel);
     }
     process.stdout.write(
@@ -110,8 +113,8 @@ async function main(argv: string[]): Promise<number> {
     const mcpEntry = path.resolve(repoRoot, "apps/newsroom-mcp/dist/index.js");
     const cliEntry = path.resolve(repoRoot, "apps/newsroom-archive/dist/cli.js");
     const plan = buildOrcaBootstrapPlan(config, {
-      mcpCommand: `node ${mcpEntry}`,
-      newsroomCliCommand: `node ${cliEntry}`,
+      mcpCommand: `${shellQuote(process.execPath)} ${shellQuote(mcpEntry)}`,
+      newsroomCliCommand: `${shellQuote(process.execPath)} ${shellQuote(cliEntry)}`,
       configPath
     });
     const apply = rest.includes("--apply");
@@ -132,9 +135,7 @@ async function main(argv: string[]): Promise<number> {
     const config = await loadNewsroomConfig(configPath);
     const staging = new StagingQueue(config.client.dataDir);
     const executor = new ProposalExecutor(config.vault.path, staging);
-    const channel = new OrcaChatChannel({
-      botName: config.channel.orca?.botName ?? config.general.projectName
-    });
+    const channel = configuredChannel(config);
     const results = await executor.verifyAndExecutePending(channel);
     process.stdout.write(JSON.stringify({ count: results.length, results }, null, 2) + "\n");
     return 0;
@@ -157,37 +158,42 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if (cmd === "backfill") {
+  if (cmd === "backfill" || cmd === "process" || (cmd === "check-breaking" && rest.includes("--process"))) {
+    const retryUnknown = getFlagValue(rest, "--retry-unknown");
+    const confirmSent = getFlagValue(rest, "--confirm-sent");
+    const manual = rest.filter((arg) => ["--retry-unknown", "--confirm-sent"].includes(arg));
+    if (manual.length && (cmd !== "process" || manual.length !== 1 ||
+        !/^out-(?:breaking-)?[a-f0-9]{64}$/.test(retryUnknown ?? confirmSent ?? ""))) {
+      throw new Error("请指定一项 process 返回的投递 key");
+    }
     const config = await loadNewsroomConfig(configPath);
-    const apply = rest.includes("--apply");
-    const token = apply
-      ? process.env[config.server.syncTokenEnv]
-      : process.env[config.server.readTokenEnv];
-    const client = new NewsroomServerClient({
-      baseUrl: config.server.baseUrl,
-      token
-    });
-    const { editions } = await client.listEditions(50);
-    const plan = planOfflineBackfill(editions);
-    if (!apply || plan.strategy === "none") {
-      process.stdout.write(JSON.stringify({ apply, plan }, null, 2) + "\n");
+    if (cmd === "backfill" && !rest.includes("--apply")) {
+      const client = new NewsroomServerClient({
+        baseUrl: config.server.baseUrl, token: process.env[config.server.readTokenEnv]
+      });
+      process.stdout.write(JSON.stringify({ apply: false, plan: await listBackfill(client) }, null, 2) + "\n");
       return 0;
     }
-
-    for (const item of plan.orderedEditions) {
-      await syncWorkspace({
-        config,
-        client,
-        editionId: item.editionId,
-        skipGitSync: rest.includes("--no-git")
-      });
-      await client.updateEditionState(item.editionId, {
-        deliveryMode: plan.chatDeliveryMode === "summary" ? "summary" : "full",
-        deliveryStatus: "delivered",
-        publishedAt: new Date().toISOString()
-      });
+    const result = await processPending({
+      config, backfill: cmd === "backfill", precheck: cmd === "check-breaking", skipGitSync: rest.includes("--no-git"),
+      retryUnknown, confirmSent
+    });
+    if (cmd === "check-breaking") {
+      // 只向预检查输出计数，正文由只读 MCP 工具返回。
+      if (result.blocked.length) process.stderr.write("暂存稿待核对 " + result.blocked.join(", ") + "\n");
+      process.stdout.write(JSON.stringify({ count: result.count }) + "\n");
+      return result.count ? 0 : 1;
     }
-    process.stdout.write(JSON.stringify({ apply: true, appliedCount: plan.orderedEditions.length, plan }, null, 2) + "\n");
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    return result.blocked.length || result.missing.length || result.deliveries.some((d) => d.status !== "delivered") ? 2 : 0;
+  }
+
+  if (cmd === "check-primary") {
+    const config = await loadNewsroomConfig(configPath);
+    const client = new NewsroomServerClient({
+      baseUrl: config.server.baseUrl, token: process.env[config.server.syncTokenEnv]
+    });
+    await verifyPrimary(config, client);
     return 0;
   }
 
@@ -220,6 +226,7 @@ main(process.argv.slice(2))
     process.exitCode = code;
   })
   .catch((err) => {
-    console.error("newsroom CLI error:", err);
+    const message = err instanceof Error ? err.message.split("\n")[0]! : "执行失败";
+    console.error("newsroom CLI error:", message.replace(/\b(?:https?|s3|postgres(?:ql)?):\/\/\S+/gi, "[已隐藏地址]"));
     process.exitCode = 1;
   });

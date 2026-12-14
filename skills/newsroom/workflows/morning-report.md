@@ -19,6 +19,6 @@
    - 重点展开写清时间、范围、关键数字与待确认处；普通消息一句话配直达原文链接；仅在影响判断/成本/迁移时写“怎么看”。
    - 调用 `get_ranking` 摘选早间榜单中值得开发者关注的项目（不把整张榜照搬到聊天）。
    - 为潜在持续事件在主段落末尾附加稳定锚点 `^ev-<slug>`。
-4. **先受控暂存定稿，再在 Home Chat 输出**：
-   - 先调用 `stage_edition_draft`（`complete_marker: true`）将完整定稿提交至受保护 Staging，交由 `newsroom-archive` 校验归档至 Obsidian 并更新 Server 账本。
-   - 随后在当前 Orca Home Chat 中按栏目清晰输出完整早报，末尾标明缺失来源与追问示例。
+4. **交接定稿并输出**。将缺失来源与追问示例写入定稿。按清单的原截稿时间核实资料，补编时沿用原期次。
+   - 调用 `stage_edition_draft`，提交完整正文、修订号、偏好版本、`event_updates` 和 `complete_marker: true`。发生版本冲突时先核对已有稿件。
+   - 若返回 `chatCopy`，在 Home Chat 独立原样输出整条消息，含末行期次与版本。返回 `null` 时交由归档程序处理，避免重复推送。

@@ -34,7 +34,8 @@ export class GenericWebhookChannel implements DeliveryChannel {
   async healthCheck(): Promise<{ ok: boolean; details: string }> {
     try {
       const parsed = new URL(this.url);
-      const ok = parsed.protocol === "https:" || parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+      const ok = !parsed.username && !parsed.password && (parsed.protocol === "https:" ||
+        (parsed.protocol === "http:" && ["127.0.0.1", "localhost"].includes(parsed.hostname)));
       return { ok, details: ok ? `Webhook target configured (${parsed.origin})` : "Webhook must use HTTPS" };
     } catch {
       return { ok: false, details: "Invalid webhook URL" };
@@ -61,6 +62,7 @@ export class GenericWebhookChannel implements DeliveryChannel {
 
       const res = await this.fetchImpl(this.url, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify({
           editionId: params.editionId ?? null,
@@ -68,14 +70,16 @@ export class GenericWebhookChannel implements DeliveryChannel {
           segment: seg
         })
       });
-      if (!res.ok) {
+      const body = (await res.text()).trim();
+      const reply = res.ok && body.startsWith("{") ? JSON.parse(body) : undefined;
+      if (!res.ok || reply?.ok === false || reply?.success === false) {
         return {
           channel: this.id,
           editionId: params.editionId,
           mode: params.mode,
           status: messageIds.length > 0 ? "partial" : "failed",
           messageIds,
-          error: `Webhook HTTP ${res.status} at segment ${seg.index}/${seg.total}`
+          error: `Webhook rejected segment ${seg.index}/${seg.total} (HTTP ${res.status})`
         };
       }
       messageIds.push(`webhook-seg-${seg.index}`);

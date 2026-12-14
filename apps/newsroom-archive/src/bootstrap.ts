@@ -4,6 +4,10 @@ import type { NewsroomConfig } from "@orca-newsroom/contracts";
 
 const execFileAsync = promisify(execFile);
 
+export function shellQuote(arg: string): string {
+  return /^[a-zA-Z0-9._/:-]+$/.test(arg) ? arg : "'" + arg.replace(/'/g, "'\\''") + "'";
+}
+
 export interface OrcaBootstrapCommand {
   label: string;
   executable: string;
@@ -14,7 +18,7 @@ export interface OrcaBootstrapCommand {
  * 基于 Orca 1.4.309 实测边界生成声明式跨设备引导计划：
  * 1. `orca bot tools add` 绑定 newsroom-mcp
  * 2. 早报 / 晚报使用 `--runs-in chat` 直出 Home Chat 绕开 8,000 字符便笺截断
- * 3. 重大快讯使用 `--trigger "<cron>" --precheck "newsroom check-breaking"` 实现零闲耗唤醒
+ * 3. 快讯预检运行 check-breaking --process，归档并核对回执后按需唤醒模型
  */
 export function buildOrcaBootstrapPlan(
   config: NewsroomConfig,
@@ -29,15 +33,17 @@ export function buildOrcaBootstrapPlan(
   const botName = config.channel.orca?.botName ?? config.general.projectName;
   const tz = config.general.timezone;
   const runsIn = config.channel.orca?.runsIn ?? "chat";
+  if (config.channel.adapter === "orca-chat" && runsIn !== "chat") {
+    throw new Error("Orca Home Chat 回执要求 channel.orca.runs_in = chat");
+  }
   const newsroomBin = options.newsroomCliCommand ?? "newsroom";
-  const quoteShellArg = (arg: string) => (/\s/.test(arg) ? `'${arg.replace(/'/g, `'\\''`)}'` : arg);
-  const configFlag = options.configPath ? ` --config ${quoteShellArg(options.configPath)}` : "";
+  const configFlag = options.configPath ? ` --config ${shellQuote(options.configPath)}` : "";
 
   return [
     {
       label: "Bind newsroom-mcp to Orca Bot",
       executable: orca,
-      args: ["bot", "tools", "add", options.mcpCommand, "--name", "newsroom", "--bot", botName, "--json"]
+      args: ["bot", "tools", "add", options.mcpCommand + configFlag, "--name", "newsroom", "--bot", botName, "--json"]
     },
     {
       label: "Create morning edition automation",
@@ -55,10 +61,12 @@ export function buildOrcaBootstrapPlan(
         "daily",
         "--time",
         config.schedule.morningPublish,
+        "--precheck",
+        `${newsroomBin} check-primary${configFlag}`,
         "--timezone",
         tz,
         "--prompt",
-        "按 newsroom Skill 的 morning-report.md 流程读取当期早报清单、原始简报、早间榜单与阅读偏好，逐条核实原文后先调用 stage_edition_draft 交接完整定稿，再在 Home Chat 按栏目输出今日完整早报。",
+        "按 newsroom Skill 的 morning-report.md 流程读取当期早报清单、原始简报、早间榜单与阅读偏好，逐条核实原文后先调用 stage_edition_draft 交接完整定稿，若工具返回 chatCopy，完整原样输出这一条消息（含末行），否则由归档程序投递。",
         "--json"
       ]
     },
@@ -78,10 +86,12 @@ export function buildOrcaBootstrapPlan(
         "daily",
         "--time",
         config.schedule.eveningPublish,
+        "--precheck",
+        `${newsroomBin} check-primary${configFlag}`,
         "--timezone",
         tz,
         "--prompt",
-        "按 newsroom Skill 的 evening-report.md 流程核对早报待确认事项、白天新增原文与同口径早晚榜单变化，先调用 stage_edition_draft 交接完整定稿，再在 Home Chat 按栏目输出今日完整晚报。",
+        "按 newsroom Skill 的 evening-report.md 流程核对早报待确认事项、白天新增原文与同口径早晚榜单变化，先调用 stage_edition_draft 交接完整定稿，若工具返回 chatCopy，完整原样输出这一条消息（含末行），否则由归档程序投递。",
         "--json"
       ]
     },
@@ -100,13 +110,13 @@ export function buildOrcaBootstrapPlan(
         "--trigger",
         config.schedule.breakingCheckCron,
         "--precheck",
-        `${newsroomBin} check-breaking${configFlag}`,
+        `${newsroomBin} check-breaking --process${configFlag}`,
         "--precheck-timeout",
-        "30",
+        "90",
         "--timezone",
         tz,
         "--prompt",
-        "按 newsroom Skill 的 breaking-news.md 流程核实高优先级快讯候选，确认一手证据且无重复提醒后立即推送简明快讯。",
+        "调用 get_pending_work。按 newsroom Skill 的 breaking-news.md 逐条核实 candidates，调用 stage_breaking_decision 提交 publish 或 dismiss，逐条原样输出非空 chatCopy。按原截稿时间补编 missing 中的期次并调用 stage_edition_draft，补编时等待归档。将 chat 中每条补报独立原样输出（含末行）。",
         "--json"
       ]
     }

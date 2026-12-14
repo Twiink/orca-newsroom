@@ -255,6 +255,12 @@ describe("newsroom-server auth, leases, ledger & API", () => {
     expect(freeze.json().manifest.candidateCount).toBe(1);
     expect(freeze.json().manifest.briefIssueIds).toContain("aihot-20261213");
 
+    const missingDraft = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/editions/2026-12-13-AM/state",
+      payload: { deliveryStatus: "delivered" }
+    });
+    expect(missingDraft.statusCode).toBe(409);
     const patched = await app.inject({
       method: "PATCH",
       url: "/api/v1/editions/2026-12-13-AM/state",
@@ -271,6 +277,10 @@ describe("newsroom-server auth, leases, ledger & API", () => {
       archiveStatus: "archived",
       deliveryStatus: "delivered"
     });
+    for (const payload of [{ draftRevision: 0 }, { draftSha256: sha256Hex("conflicting replacement") }]) {
+      const stale = await app.inject({ method: "PATCH", url: "/api/v1/editions/2026-12-13-AM/state", payload });
+      expect(stale.statusCode).toBe(409);
+    }
 
     await app.close();
   });
@@ -288,7 +298,8 @@ describe("newsroom-server auth, leases, ledger & API", () => {
       "newsroom.briefs",
       "newsroom.breaking_candidates",
       "newsroom.breaking_deliveries",
-      "newsroom.preference_revisions"
+      "newsroom.preference_revisions",
+      "newsroom.article_cursors"
     ]) {
       expect(sql).toContain(`create table if not exists ${table}`);
     }

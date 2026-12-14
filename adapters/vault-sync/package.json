@@ -16,6 +16,7 @@
     "clean": "rm -rf dist *.tsbuildinfo"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
     "@orca-newsroom/contracts": "workspace:*",
     "@orca-newsroom/core": "workspace:*"
   }

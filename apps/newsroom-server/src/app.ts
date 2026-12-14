@@ -191,7 +191,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   app.get("/api/v1/editions", { preHandler: requireScope("read") }, async (request) => {
     const q = request.query as Record<string, string | undefined>;
     const limit = q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 100) : 30;
-    const editions = await store.listEditions(limit);
+    const editions = await store.listEditions(limit, q["before"] as EditionId | undefined);
     return { editions, count: editions.length };
   });
 
@@ -428,7 +428,20 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       if (!parsedBody.success) {
         return reply.code(400).send({ error: "validation_error", issues: parsedBody.error.issues });
       }
-      const updated = await store.updateEditionState(parsedId.data as EditionId, parsedBody.data);
+      const current = await store.getEdition(parsedId.data as EditionId);
+      const patch = parsedBody.data;
+      if (current &&
+          ((patch.draftRevision !== undefined && patch.draftRevision < current.draftRevision) ||
+            ((patch.draftRevision ?? current.draftRevision) === current.draftRevision && current.draftSha256 &&
+             patch.draftSha256 && patch.draftSha256 !== current.draftSha256))) {
+        return reply.code(409).send({ error: "revision_conflict" });
+      }
+      if (current && patch.deliveryStatus === "delivered" &&
+          ((patch.archiveStatus ?? current.archiveStatus) !== "archived" ||
+           !(patch.draftSha256 ?? current.draftSha256) || !(patch.draftRevision ?? current.draftRevision))) {
+        return reply.code(409).send({ error: "archive_required" });
+      }
+      const updated = await store.updateEditionState(parsedId.data as EditionId, patch);
       if (!updated) {
         return reply.code(404).send({ error: "not_found", message: `Edition ${editionId} not found` });
       }

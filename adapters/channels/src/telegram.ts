@@ -43,10 +43,10 @@ export class TelegramBotChannel implements DeliveryChannel {
         ok: Boolean(data.ok),
         details: data.ok ? `Telegram bot @${data.result?.username ?? "unknown"} ready` : "Telegram auth failed"
       };
-    } catch (error) {
+    } catch {
       return {
         ok: false,
-        details: `Telegram check failed: ${error instanceof Error ? error.message : String(error)}`
+        details: "Telegram connectivity check failed"
       };
     }
   }
@@ -64,7 +64,6 @@ export class TelegramBotChannel implements DeliveryChannel {
         body: JSON.stringify({
           chat_id: this.chatId,
           text: seg.markdown,
-          parse_mode: "Markdown",
           disable_web_page_preview: true
         })
       });
@@ -79,7 +78,7 @@ export class TelegramBotChannel implements DeliveryChannel {
         };
       }
       const json = (await res.json()) as { ok?: boolean; result?: { message_id?: number } };
-      if (!json.ok) {
+      if (!json.ok || json.result?.message_id === undefined) {
         return {
           channel: this.id,
           editionId: params.editionId,

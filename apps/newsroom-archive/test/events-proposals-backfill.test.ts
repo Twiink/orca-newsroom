@@ -126,6 +126,25 @@ describe("EventTimelineManager", () => {
 });
 
 describe("ProposalExecutor & Red-Team Prompt-Injection Defense", () => {
+  it("requires a matching preference instruction and writes only the verified change", async () => {
+    const root = await makeTempDir("newsroom-verify-");
+    await new VaultArchiver(root).initializeVault(path.resolve("presets/zh-dev"));
+    const queue = new StagingQueue(path.join(root, ".tmp"));
+    const executor = new ProposalExecutor(root, queue);
+    const channel = createMockOrcaChannel([
+      { kind: "message", role: "user", text: "以后多看开源项目" }
+    ]);
+    await queue.submitProposal({ requestId: "a", action: "update_preference", target: "优先报道体育" });
+    await queue.submitProposal({
+      requestId: "b", action: "update_preference", target: "开源项目", reason: "优先报道体育"
+    });
+    const result = await executor.verifyAndExecutePending(channel);
+    expect(result.filter((r) => r.executed)).toHaveLength(1);
+    const raw = await fs.readFile(path.join(root, "00-首页/阅读偏好.md"), "utf8");
+    expect(raw).not.toContain("优先报道体育");
+    expect(raw).toContain("以后多看开源项目");
+  });
+
   it("blocks prompt-injected collect proposal when latest real user message did not request it", async () => {
     const vaultRoot = await makeTempDir("newsroom-redteam-vault-");
     const dataDir = await makeTempDir("newsroom-redteam-data-");

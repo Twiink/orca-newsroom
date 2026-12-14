@@ -69,6 +69,14 @@ describe("Multi-channel proactive DeliveryChannel adapters", () => {
     expect(receipt.messageIds).toHaveLength(2);
   });
 
+  it("does not acknowledge an explicit webhook rejection with HTTP 200", async () => {
+    const webhook = new GenericWebhookChannel({
+      url: "https://hooks.example.org/newsroom",
+      fetchImpl: async () => Response.json({ ok: false })
+    });
+    expect((await webhook.deliver({ mode: "full", segments: SAMPLE_SEGMENTS })).status).toBe("failed");
+  });
+
   it("sends edition & segment headers via GenericWebhookChannel", async () => {
     const seenHeaders: Array<Record<string, string>> = [];
     const webhook = new GenericWebhookChannel({

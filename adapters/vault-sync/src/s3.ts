@@ -25,12 +25,7 @@ export interface S3VaultSyncOptions {
 }
 
 async function collectMarkdownFiles(rootDir: string, current = rootDir): Promise<string[]> {
-  let entries;
-  try {
-    entries = await fs.readdir(current, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  const entries = await fs.readdir(current, { withFileTypes: true });
   const out: string[] = [];
   for (const e of entries) {
     if (e.name.startsWith(".")) continue;
@@ -47,7 +42,7 @@ async function collectMarkdownFiles(rootDir: string, current = rootDir): Promise
 /**
  * S3 / R2 / OSS 兼容对象存储仓库同步适配器：
  * - 强制所有对象键采用 NFC 规范化路径；
- * - 按 SHA-256 校验值仅增量上传或拉取有变化的文件，零冗余流量。
+ * - 按 SHA-256 校验值增量传输 Markdown 正文。
  */
 export class S3VaultSyncAdapter implements VaultSyncAdapter {
   readonly id = "s3";
@@ -57,7 +52,7 @@ export class S3VaultSyncAdapter implements VaultSyncAdapter {
 
   constructor(options: S3VaultSyncOptions) {
     this.bucket = options.bucket;
-    this.prefix = (options.prefix ?? "newsroom-vault/").replace(/^\/+/, "");
+    this.prefix = (options.prefix ?? "newsroom-vault").replace(/^\/+|\/+$/g, "") + "/";
     this.transport = options.transport;
   }
 
@@ -78,10 +73,10 @@ export class S3VaultSyncAdapter implements VaultSyncAdapter {
         ok: true,
         details: `Object storage bucket "${this.bucket}" reachable (${objects.length} remote notes)`
       };
-    } catch (error) {
+    } catch {
       return {
         ok: false,
-        details: `Object storage check failed: ${error instanceof Error ? error.message : String(error)}`
+        details: "Object storage check failed"
       };
     }
   }
@@ -98,19 +93,21 @@ export class S3VaultSyncAdapter implements VaultSyncAdapter {
       let localHash: string | null = null;
       try {
         localHash = sha256Hex(await fs.readFile(localPath, "utf8"));
-      } catch {
-        localHash = null;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
 
       if (localHash === remote.sha256) {
         continue;
       }
+      if (localHash !== null) throw new Error(`S3 恢复冲突，已保留本机文件 ${rel}`);
       const content = await this.transport.getObject(remote.key);
-      if (content !== null) {
-        await fs.mkdir(path.dirname(localPath), { recursive: true });
-        await fs.writeFile(localPath, content, "utf8");
-        downloaded += 1;
+      if (content === null || !remote.sha256 || sha256Hex(content) !== remote.sha256) {
+        throw new Error(`S3 校验失败 ${rel}`);
       }
+      await fs.mkdir(path.dirname(localPath), { recursive: true });
+      await fs.writeFile(localPath, content, { encoding: "utf8", flag: "wx" });
+      downloaded += 1;
     }
 
     return {

@@ -5,81 +5,44 @@ export interface SegmentMarkdownOptions {
   maxCodeUnits?: number;
 }
 
-/**
- * 将长篇 Markdown 按 UTF-16 代码单元安全切分为适合外部聊天通道的分段：
- * - 优先在标题或空行自然段边界切分；
- * - 绝不切断单行内的 Markdown 链接 `[text](url)`；
- * - 每段头部附加序号 `（第 i/N 段）`，去掉外壳后正文完整无损。
- */
+/** 优先整段、整行发送。超长行按 Unicode 字符拆分，保留完整的行内链接。 */
 export function segmentMarkdownForChannel(
   markdown: string,
   options: SegmentMarkdownOptions
 ): DeliverySegment[] {
-  const maxUnits = Math.max(options.maxCodeUnits ?? 3500, 400);
-  const headerReserve = 120;
-  const bodyLimit = Math.max(maxUnits - headerReserve, 200);
-  const trimmed = markdown.trim();
+  const maxUnits = options.maxCodeUnits ?? 3500;
+  const text = markdown.trim();
+  if (!text) return [];
+  if (text.length <= maxUnits) return [{ title: options.titlePrefix, index: 1, total: 1, markdown: text }];
 
-  if (!trimmed) {
-    return [];
-  }
-
-  const blocks = trimmed.split(/\n{2,}/);
+  // 即使每个字符独占一段，序号位数也不会超过正文长度的位数。
+  const digits = String(text.length).length;
+  const bodyLimit = maxUnits - options.titlePrefix.length - 2 * digits - "**（/）**\n\n".length;
+  if (bodyLimit < 2) throw new Error("Channel limit too small for the segment title");
   const rawChunks: string[] = [];
-  let current = "";
-
-  const pushChunk = (chunk: string) => {
-    const clean = chunk.trim();
-    if (clean) rawChunks.push(clean);
+  let chunk = "";
+  const flush = () => {
+    if (chunk.trim()) rawChunks.push(chunk);
+    chunk = "";
   };
 
-  for (const block of blocks) {
-    if (current.length === 0) {
-      if (block.length <= bodyLimit) {
-        current = block;
-      } else {
-        // 超长单块按行切分，确保不拆断行内 Markdown 链接
-        const lines = block.split("\n");
-        let lineBuf = "";
-        for (const line of lines) {
-          if (lineBuf.length === 0) {
-            lineBuf = line;
-          } else if (lineBuf.length + 1 + line.length <= bodyLimit) {
-            lineBuf = `${lineBuf}\n${line}`;
-          } else {
-            pushChunk(lineBuf);
-            lineBuf = line;
-          }
-        }
-        current = lineBuf;
+  for (const paragraph of text.split(/(?<=\n)\n/)) {
+    if (chunk && chunk.length + 1 + paragraph.length > bodyLimit) flush();
+    if (chunk) chunk += "\n";
+    for (const line of paragraph.split(/(?<=\n)/)) {
+      if (chunk.length + line.length > bodyLimit) flush();
+      if (line.length <= bodyLimit) {
+        chunk += line;
+        continue;
       }
-      continue;
-    }
-
-    if (current.length + 2 + block.length <= bodyLimit) {
-      current = `${current}\n\n${block}`;
-    } else {
-      pushChunk(current);
-      if (block.length <= bodyLimit) {
-        current = block;
-      } else {
-        const lines = block.split("\n");
-        let lineBuf = "";
-        for (const line of lines) {
-          if (lineBuf.length === 0) {
-            lineBuf = line;
-          } else if (lineBuf.length + 1 + line.length <= bodyLimit) {
-            lineBuf = `${lineBuf}\n${line}`;
-          } else {
-            pushChunk(lineBuf);
-            lineBuf = line;
-          }
-        }
-        current = lineBuf;
+      for (const [token] of line.matchAll(/!?\[[^\[\]\n]*\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)|./gsu)) {
+        if (token.length > bodyLimit) throw new Error("Markdown link exceeds channel limit");
+        if (chunk.length + token.length > bodyLimit) flush();
+        chunk += token;
       }
     }
   }
-  pushChunk(current);
+  flush();
 
   const total = rawChunks.length;
   return rawChunks.map((body, idx) => {

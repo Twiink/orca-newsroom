@@ -33,6 +33,7 @@ export class StagingQueue {
     await this.ensureDirs();
     parseEditionId(draft.editionId);
 
+    if (!Number.isSafeInteger(draft.revision) || draft.revision < 1) throw new Error("Invalid draft revision");
     if (draft.completeMarker !== true) {
       throw new Error("Refused incomplete edition draft: completeMarker must be true");
     }
@@ -51,7 +52,7 @@ export class StagingQueue {
       ...draft,
       contentSha256: computedHash
     };
-    const stagedId = `${draft.editionId}-r${draft.revision}-${computedHash.slice(0, 8)}`;
+    const stagedId = `${draft.editionId}-r${draft.revision}-${computedHash}`;
     const record: StagedDraftRecord = {
       stagedId,
       stagedAt: new Date().toISOString(),
@@ -67,27 +68,33 @@ export class StagingQueue {
   }
 
   async getLatestStagedDraft(editionId: EditionId): Promise<StagedDraftRecord | null> {
-    await this.ensureDirs();
-    const files = (await fs.readdir(this.draftsDir))
-      .filter((f) => f.startsWith(`${editionId}-`) && f.endsWith(".json"))
-      .sort();
-    if (files.length === 0) {
-      return null;
-    }
-    const latestFile = files[files.length - 1]!;
-    const raw = await fs.readFile(path.join(this.draftsDir, latestFile), "utf8");
-    return JSON.parse(raw) as StagedDraftRecord;
+    return (await this.listStagedDrafts(editionId)).at(-1) ?? null;
   }
 
-  async listStagedDrafts(): Promise<StagedDraftRecord[]> {
+  async listStagedDrafts(editionId?: EditionId): Promise<StagedDraftRecord[]> {
     await this.ensureDirs();
     const files = (await fs.readdir(this.draftsDir)).filter((f) => f.endsWith(".json")).sort();
     const results: StagedDraftRecord[] = [];
     for (const f of files) {
+      if (editionId && !f.startsWith(`${editionId}-`)) continue;
       const raw = await fs.readFile(path.join(this.draftsDir, f), "utf8");
-      results.push(JSON.parse(raw) as StagedDraftRecord);
+      const record = JSON.parse(raw) as StagedDraftRecord;
+      const { draft } = record;
+      if (record.stagedId + ".json" !== f || !f.startsWith(`${draft.editionId}-r${draft.revision}-`) ||
+          draft.completeMarker !== true || !Number.isSafeInteger(draft.revision) || draft.revision < 1 ||
+          !draft.markdown.trim() || sha256Hex(draft.markdown) !== draft.contentSha256) {
+        throw new Error("Invalid staged draft");
+      }
+      parseEditionId(draft.editionId);
+      results.push(record);
     }
-    return results;
+    return results.sort((a, b) => a.draft.editionId.localeCompare(b.draft.editionId) ||
+      a.draft.revision - b.draft.revision);
+  }
+
+  async acknowledgeDraft(record: StagedDraftRecord): Promise<void> {
+    if (!/^[\d-]+-(AM|PM)-r\d+-[a-f0-9]+$/.test(record.stagedId)) throw new Error("Invalid staged ID");
+    await fs.rm(path.join(this.draftsDir, record.stagedId + ".json"), { force: true });
   }
 
   async submitProposal(input: {

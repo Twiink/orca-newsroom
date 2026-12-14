@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SourceRegistry } from "@orca-newsroom/adapter-sources";
+import { MinifluxSourceAdapter, SourceRegistry } from "@orca-newsroom/adapter-sources";
 import type { SourceAdapter } from "@orca-newsroom/contracts";
 import { sha256Hex } from "@orca-newsroom/core";
 import { buildServer } from "../src/app.js";
@@ -7,6 +7,63 @@ import { NewsroomScheduler } from "../src/scheduler.js";
 import { InMemoryLedgerStore } from "../src/store/index.js";
 
 describe("NewsroomScheduler & manual ops API", () => {
+  it("drains Miniflux pages and resumes at the persisted ID after a restart", async () => {
+    const store = new InMemoryLedgerStore();
+    const registry = new SourceRegistry();
+    const starts: number[] = [];
+    let count = 150;
+    registry.register(new MinifluxSourceAdapter({
+      baseUrl: "https://example.invalid", apiKey: "",
+      fetchImpl: async (url) => {
+        const q = new URL(String(url));
+        if (q.pathname === "/v1/feeds") return Response.json([{ id: 1, title: "RSS" }]);
+        if (q.searchParams.get("direction") === "desc") return Response.json({
+          entries: [{ id: 150, feed_id: 1, title: "Revision", url: "https://example.org/150" }]
+        });
+        const start = Number(q.searchParams.get("after_entry_id") ?? 0);
+        starts.push(start);
+        const entries = Array.from({ length: count - start }, (_, i) => ({
+          id: i + 1 + start, feed_id: 1, title: "Article", url: "https://example.org/" + (i + 1 + start)
+        }));
+        return Response.json({ total: entries.length, entries: entries.slice(0, 100) });
+      }
+    }));
+    const poll = () => new NewsroomScheduler({ store, registry }).runPollOnce();
+    expect((await poll()).articlesInserted).toBe(150);
+    count++;
+    expect(await poll()).toMatchObject({ articlesInserted: 1, articlesRevised: 1 });
+    expect((await store.getArticle("miniflux", "150"))?.title).toBe("Revision");
+    expect(starts).toEqual([0, 100, 150]);
+    expect(await store.getArticle("miniflux", "151")).toBeTruthy();
+    expect((await store.listSourceStates())[0]?.lastError).toBeNull();
+  });
+
+  it("resumes at the last committed page on a mid-poll error, even when a page contains no usable URLs", async () => {
+    const store = new InMemoryLedgerStore();
+    const registry = new SourceRegistry();
+    let fail = true;
+    registry.register(new MinifluxSourceAdapter({
+      baseUrl: "https://example.invalid", apiKey: "",
+      fetchImpl: async (url) => {
+        const q = new URL(String(url));
+        if (q.pathname === "/v1/feeds") return Response.json([{ id: 1, title: "RSS" }]);
+        if (q.searchParams.get("direction") === "desc") return Response.json({ entries: [] });
+        if (!q.searchParams.has("after_entry_id")) return Response.json({
+          total: 2, entries: [{ id: 100, feed_id: 1, title: "Invalid", url: "" }]
+        });
+        if (fail) throw new Error("interrupt");
+        return Response.json({ total: 1, entries: [{ id: 101, feed_id: 1, title: "OK", url: "https://example.org/101" }] });
+      }
+    }));
+    const scheduler = new NewsroomScheduler({ store, registry });
+    expect((await scheduler.runPollOnce()).errors).toHaveLength(1);
+    expect(await store.getArticleCursor("miniflux")).toBe("100");
+    fail = false;
+    expect(await scheduler.runPollOnce()).toMatchObject({ articlesInserted: 1, errors: [] });
+    expect(await store.getArticleCursor("miniflux")).toBe("101");
+    expect((await store.listSourceStates()).some((s) => s.lastError)).toBe(false);
+  });
+
   it("isolates single-adapter failures during poll and auto-queues whitelisted breaking alerts", async () => {
     const store = new InMemoryLedgerStore();
     const registry = new SourceRegistry();

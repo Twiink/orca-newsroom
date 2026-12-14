@@ -77,7 +77,7 @@ export class NewsroomScheduler {
   private pollTimer: NodeJS.Timeout | null = null;
   private cutoffTimer: NodeJS.Timeout | null = null;
   private readonly triggeredSlots = new Set<string>();
-  private runningPoll = false;
+  private runningPoll?: Promise<PollCycleSummary>;
 
   constructor(options: NewsroomSchedulerOptions) {
     this.registry = options.registry;
@@ -93,18 +93,15 @@ export class NewsroomScheduler {
     };
   }
 
-  async runPollOnce(): Promise<PollCycleSummary> {
-    if (this.runningPoll) {
-      return {
-        articlesInserted: 0,
-        articlesRevised: 0,
-        briefsSaved: 0,
-        breakingQueued: 0,
-        errors: []
-      };
-    }
+  runPollOnce(): Promise<PollCycleSummary> {
+    // 截稿和轮询可能同时到达。复用同一个进行中的采集结果，避免冻结半页数据。
+    this.runningPoll ??= this.pollAdapters().finally(() => {
+      this.runningPoll = undefined;
+    });
+    return this.runningPoll;
+  }
 
-    this.runningPoll = true;
+  private async pollAdapters(): Promise<PollCycleSummary> {
     const summary: PollCycleSummary = {
       articlesInserted: 0,
       articlesRevised: 0,
@@ -113,12 +110,20 @@ export class NewsroomScheduler {
       errors: []
     };
 
-    try {
-      const nowIso = this.nowImpl().toISOString();
-      for (const adapter of this.registry.list()) {
-        if (adapter.fetchArticles) {
-          try {
-            const res = await adapter.fetchArticles({ limit: 100 });
+    const nowIso = this.nowImpl().toISOString();
+    for (const adapter of this.registry.list()) {
+      if (adapter.fetchArticles) {
+        try {
+          let cursor = await this.store.getArticleCursor(adapter.id);
+          let firstPage = true;
+          for (;;) {
+            const res = await adapter.fetchArticles({ limit: 100, cursor, includeRecentRevisions: firstPage });
+            firstPage = false;
+            const next = res.nextCursor;
+            if ((res.hasMore && (!next || next === cursor)) ||
+                (cursor && next && /^\d+$/.test(cursor) && /^\d+$/.test(next) && BigInt(next) < BigInt(cursor))) {
+              throw new Error("Pagination cursor did not advance");
+            }
             const stats = await this.store.upsertArticles(res.items);
             summary.articlesInserted += stats.inserted;
             summary.articlesRevised += stats.revised;
@@ -144,46 +149,50 @@ export class NewsroomScheduler {
               }
             }
 
-            const descriptors = await adapter.describe().catch(() => []);
-            for (const d of descriptors) {
-              await this.store.upsertSourceState({
-                ...d,
-                lastSuccessAt: nowIso,
-                lastError: null,
-                cursor: res.nextCursor ?? null
-              });
+            // 包括快讯在内的整页数据都已落库后，再推进续采位置。
+            if (next && next !== cursor) {
+              await this.store.saveArticleCursor(adapter.id, next);
+              cursor = next;
             }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            summary.errors.push({ adapterId: adapter.id, error: msg });
+            if (!res.hasMore) break;
+          }
+
+          for (const d of await adapter.describe()) {
             await this.store.upsertSourceState({
-              id: `${adapter.id}:adapter`,
-              name: adapter.id,
-              adapter: adapter.id,
-              kind: adapter.kind,
-              enabled: true,
-              lastError: msg
+              ...d,
+              lastSuccessAt: d.lastSuccessAt ?? (d.lastError ? null : nowIso),
+              lastError: d.lastError ?? null
             });
           }
-        }
-
-        if (adapter.fetchBriefs) {
-          try {
-            const briefs = await adapter.fetchBriefs({});
-            for (const brief of briefs) {
-              const saved = await this.store.saveBrief(brief);
-              if (saved.created) {
-                summary.briefsSaved += 1;
-              }
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            summary.errors.push({ adapterId: adapter.id, error: msg });
-          }
+          await this.store.clearAdapterError(adapter.id);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          summary.errors.push({ adapterId: adapter.id, error: msg });
+          await this.store.upsertSourceState({
+            id: `${adapter.id}:adapter`,
+            name: adapter.id,
+            adapter: adapter.id,
+            kind: adapter.kind,
+            enabled: true,
+            lastError: msg
+          });
         }
       }
-    } finally {
-      this.runningPoll = false;
+
+      if (adapter.fetchBriefs) {
+        try {
+          const briefs = await adapter.fetchBriefs({});
+          for (const brief of briefs) {
+            const saved = await this.store.saveBrief(brief);
+            if (saved.created) {
+              summary.briefsSaved += 1;
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          summary.errors.push({ adapterId: adapter.id, error: msg });
+        }
+      }
     }
 
     return summary;

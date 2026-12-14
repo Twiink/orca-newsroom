@@ -11,6 +11,7 @@ import type {
 import {
   compareRankingSnapshots,
   parseEditionId,
+  parseMarkdownNote,
   resolveSafeVaultPath,
   sanitizeFilenameSegment,
   sha256Hex,
@@ -56,8 +57,63 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
+export function reportPath(editionId: EditionId): string {
+  const parsed = parseEditionId(editionId);
+  const label = parsed.edition === "morning" ? "日报" : "晚报";
+  return `01-每日资讯/${parsed.year}/${parsed.month}/${parsed.date} ${label}.md`;
+}
+
+// 读取时只取经过校验的原稿，避免把后加的私人批注投递到聊天。
+function originalMarkdown(body: string, meta: Record<string, unknown>): string | null {
+  const text = body.replace(/^\r?\n/, "");
+  const length = meta["draft_length"];
+  const candidates = typeof length === "number"
+    ? [text.slice(0, length)]
+    : [text, text.replace(/\n$/, "")];
+  return candidates.find((s) => s.trim() && sha256Hex(s) === meta["content_sha256"]) ?? null;
+}
+
 export class VaultArchiver {
   constructor(private readonly vaultRoot: string) {}
+
+  async readReport(editionId: EditionId) {
+    const full = resolveSafeVaultPath(this.vaultRoot, reportPath(editionId));
+    let raw: string;
+    try {
+      raw = await fs.readFile(full, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    const { body, frontmatter: meta } = parseMarkdownNote(raw);
+    const revision = Number(meta["revision"]);
+    if (meta["kind"] !== "report" || meta["edition_id"] !== editionId ||
+        !Number.isSafeInteger(revision) || revision < 1 || typeof meta["content_sha256"] !== "string") {
+      throw new Error(`${editionId} 已有文件元数据异常，已保留原件`);
+    }
+    return { raw, meta, body, revision, hash: meta["content_sha256"], markdown: originalMarkdown(body, meta) };
+  }
+
+  async recordDelivery(
+    edition: { id: EditionId; revision: number; hash: string },
+    mode: "summary" | "full",
+    publishedAt: string
+  ): Promise<void> {
+    const report = await this.readReport(edition.id);
+    if (!report || report.revision !== edition.revision || report.hash !== edition.hash) return;
+    // 仅改归档器生成的三个属性，逐字保留正文、YAML 注释和个人批注。
+    const header = report.raw.slice(0, report.raw.length - report.body.length)
+      .replace(/^delivery_status: [^\r\n]*/m, "delivery_status: delivered")
+      .replace(/^delivery_mode: [^\r\n]*/m, "delivery_mode: " + mode)
+      .replace(/^published_at: [^\r\n]*/m, "published_at: " + publishedAt);
+    const content = header + report.body;
+    if (report.raw === content) return;
+    const file = resolveSafeVaultPath(this.vaultRoot, reportPath(edition.id));
+    if (await fs.readFile(file, "utf8") !== report.raw) {
+      throw new Error(`${edition.id} 回填期间原件已变动，请重试`);
+    }
+    await atomicWriteFile(file, content);
+  }
 
   /**
    * 初始化专用 Obsidian 仓库目录骨架，并从 preset 目录复制默认关注/偏好与模板（绝不覆盖已有手改文件）。
@@ -277,19 +333,33 @@ export class VaultArchiver {
       deliveryStatus?: "pending" | "delivered" | "partial" | "failed" | "unknown";
       publishedAt?: string | null;
     } = {}
-  ): Promise<{ relativePath: string; contentSha256: string }> {
+  ): Promise<{ relativePath: string; contentSha256: string; changed: boolean; stale?: boolean }> {
     const parsed = parseEditionId(draft.editionId);
     const computedHash = sha256Hex(draft.markdown);
     if (draft.contentSha256 !== computedHash) {
       throw new Error("Draft SHA-256 verification failed during archive");
     }
 
-    const label = parsed.edition === "morning" ? "日报" : "晚报";
-    const relativePath = `01-每日资讯/${parsed.year}/${parsed.month}/${parsed.date} ${label}.md`;
+    if (!draft.completeMarker || !draft.markdown.trim() || !Number.isSafeInteger(draft.revision) || draft.revision < 1) {
+      throw new Error("Invalid or incomplete draft");
+    }
+    const relativePath = reportPath(draft.editionId);
     const fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);
-
-    const content = stringifyMarkdownNote(
+    const existing = await this.readReport(draft.editionId);
+    if (existing && draft.revision <= existing.revision) {
+      if (draft.revision === existing.revision && existing.hash !== computedHash) {
+        throw new Error(`${draft.editionId} 同一修订号内容冲突，已保留原件`);
+      }
+      return { relativePath, contentSha256: existing.hash, changed: false, stale: draft.revision < existing.revision };
+    }
+    if (existing && !existing.markdown) {
+      throw new Error(`${draft.editionId} 正文已被编辑，请合并修订后再同步，已保留原件`);
+    }
+    // 新版用明确的正文长度分开后续批注。旧版仅在能完整验证原稿时允许升级。
+    const tail = existing ? existing.body.replace(/^\r?\n/, "").slice(existing.markdown!.length) : "";
+    const header = stringifyMarkdownNote(
       {
+        ...existing?.meta,
         kind: "report",
         date: parsed.date,
         edition: parsed.edition,
@@ -302,14 +372,18 @@ export class VaultArchiver {
         preference_revision: draft.preferenceRevision,
         revision: draft.revision,
         content_sha256: computedHash,
-        tags: [parsed.edition === "morning" ? "资料/日报" : "资料/晚报"]
+        draft_length: draft.markdown.length,
+        tags: existing?.meta["tags"] ?? [parsed.edition === "morning" ? "资料/日报" : "资料/晚报"]
       },
-      draft.markdown
-    );
-
+      ""
+    ).trimEnd();
+    const content = `${header}\n\n${draft.markdown}${tail || (draft.markdown.endsWith("\n") ? "" : "\n")}`;
+    if (existing && await fs.readFile(fullPath, "utf8") !== existing.raw) {
+      throw new Error(`${draft.editionId} 更新期间原件已变动，请重试`);
+    }
     await atomicWriteFile(fullPath, content);
     await this.updateHomeIndex(parsed.date);
-    return { relativePath, contentSha256: computedHash };
+    return { relativePath, contentSha256: computedHash, changed: true };
   }
 
   async updateHomeIndex(dateYmd: string): Promise<void> {

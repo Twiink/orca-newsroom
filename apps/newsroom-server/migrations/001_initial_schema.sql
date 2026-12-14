@@ -176,3 +176,9 @@ create table if not exists newsroom.preference_revisions (
   effective_at timestamptz not null default now(),
   updated_by text not null
 );
+
+-- 9. 信源采集游标。Miniflux 以整个账号的条目 ID 翻页，订阅增删不影响进度。
+create table if not exists newsroom.article_cursors (
+  adapter text primary key,
+  last_cursor text not null
+);

@@ -21,7 +21,8 @@ export interface SourceAdapter {
     until?: string;
     cursor?: string;
     limit?: number;
-  }): Promise<{ items: ArticleCandidate[]; nextCursor?: string }>;
+    includeRecentRevisions?: boolean;
+  }): Promise<{ items: ArticleCandidate[]; nextCursor?: string; hasMore?: boolean }>;
   fetchRanking?(params: {
     boardId: string;
     editionId: EditionId;
@@ -66,6 +67,7 @@ export interface DeliveryChannel {
   readonly id: string;
   readonly supportsProactiveSegmentation: boolean;
   readonly maxMessageCodeUnits?: number;
+  hasAssistantMessage?(markdown: string): Promise<boolean>;
   healthCheck(): Promise<{ ok: boolean; details: string }>;
   deliver?(params: {
     editionId?: EditionId;

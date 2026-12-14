@@ -23,6 +23,7 @@ import type {
 export class InMemoryLedgerStore implements LedgerStore {
   private primaryLease: ClientLease | null = null;
   private readonly sources = new Map<string, SourceDescriptor>();
+  private readonly cursors = new Map<string, string>();
   private readonly articles = new Map<string, ArticleCandidate & { revision: number }>();
   private readonly editions = new Map<EditionId, EditionRecord>();
   private readonly rankings = new Map<string, RankingBoardSnapshot>();
@@ -68,6 +69,18 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   async listSourceStates(): Promise<SourceDescriptor[]> {
     return [...this.sources.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async getArticleCursor(adapter: string): Promise<string | undefined> {
+    return this.cursors.get(adapter);
+  }
+
+  async saveArticleCursor(adapter: string, cursor: string): Promise<void> {
+    this.cursors.set(adapter, cursor);
+  }
+
+  async clearAdapterError(adapter: string): Promise<void> {
+    this.sources.delete(`${adapter}:adapter`);
   }
 
   async upsertArticles(
@@ -165,8 +178,9 @@ export class InMemoryLedgerStore implements LedgerStore {
     return hit ? { ...hit } : null;
   }
 
-  async listEditions(limit = 30): Promise<EditionRecord[]> {
+  async listEditions(limit = 30, before?: EditionId): Promise<EditionRecord[]> {
     return [...this.editions.values()]
+      .filter((e) => !before || e.editionId < before)
       .sort((a, b) => b.editionId.localeCompare(a.editionId))
       .slice(0, limit);
   }

@@ -16,6 +16,7 @@
     "clean": "rm -rf dist *.tsbuildinfo"
   },
   "dependencies": {
-    "@orca-newsroom/contracts": "workspace:*"
+    "@orca-newsroom/contracts": "workspace:*",
+    "smol-toml": "^1.9.1"
   }
 }

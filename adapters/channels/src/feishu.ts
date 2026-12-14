@@ -70,14 +70,14 @@ export class FeishuWebhookChannel implements DeliveryChannel {
         };
       }
       const data = (await res.json()) as { code?: number; msg?: string };
-      if (data.code && data.code !== 0) {
+      if (data.code !== 0) {
         return {
           channel: this.id,
           editionId: params.editionId,
           mode: params.mode,
           status: messageIds.length > 0 ? "partial" : "failed",
           messageIds,
-          error: `Feishu API error ${data.code}: ${data.msg ?? "unknown"}`
+          error: `Feishu API error ${data.code ?? "missing status"}`
         };
       }
       messageIds.push(`feishu-seg-${seg.index}`);

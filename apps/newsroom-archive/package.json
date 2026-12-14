@@ -17,7 +17,6 @@
     "@orca-newsroom/adapter-vault-sync": "workspace:*",
     "@orca-newsroom/client-sdk": "workspace:*",
     "@orca-newsroom/contracts": "workspace:*",
-    "@orca-newsroom/core": "workspace:*",
-    "smol-toml": "^1.9.1"
+    "@orca-newsroom/core": "workspace:*"
   }
 }

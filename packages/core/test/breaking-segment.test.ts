@@ -57,6 +57,16 @@ describe("Breaking news whitelist hard rules", () => {
 });
 
 describe("Markdown channel segmentation", () => {
+  it("enforces the channel limit even for a single unbroken line of emoji and links", () => {
+    const line = "📝".repeat(500) + "[原文](https://example.org/a(b))" + "测试".repeat(500);
+    const segments = segmentMarkdownForChannel(line, { titlePrefix: "日报", maxCodeUnits: 120 });
+    for (const part of segments) {
+      expect(part.markdown.length).toBeLessThanOrEqual(120);
+      expect(part.markdown).not.toMatch(/[\ud800-\udfff]/u);
+    }
+    expect(segments.map((s) => s.markdown.slice(s.title.length + 6)).join("")).toBe(line);
+    expect(segments.some((s) => s.markdown.includes("[原文](https://example.org/a(b))"))).toBe(true);
+  });
   it("splits long markdown cleanly without breaking markdown links", () => {
     const link = "[Official Release Notes](https://example.org/very/long/release/path/2026-12-13)";
     const para = `核心进展说明与详细影响分析，附直达原文：${link}。`.repeat(6);
@@ -69,7 +79,7 @@ describe("Markdown channel segmentation", () => {
 
     expect(segments.length).toBeGreaterThan(1);
     for (const seg of segments) {
-      expect(seg.markdown.length).toBeLessThanOrEqual(700);
+      expect(seg.markdown.length).toBeLessThanOrEqual(600);
       expect(seg.title).toContain(`（${seg.index}/${seg.total}）`);
       // Ensure no broken markdown link syntax
       const openBrackets = (seg.markdown.match(/\[Official Release Notes\]/g) ?? []).length;

@@ -87,6 +87,9 @@ export interface LedgerStore {
   // Sources
   upsertSourceState(descriptor: SourceDescriptor & { cursor?: string | null }): Promise<void>;
   listSourceStates(): Promise<SourceDescriptor[]>;
+  getArticleCursor(adapter: string): Promise<string | undefined>;
+  saveArticleCursor(adapter: string, cursor: string): Promise<void>;
+  clearAdapterError(adapter: string): Promise<void>;
 
   // Articles
   upsertArticles(articles: ArticleCandidate[]): Promise<{ inserted: number; revised: number; unchanged: number }>;
@@ -96,7 +99,7 @@ export interface LedgerStore {
   // Editions
   saveEditionManifest(manifest: EditionManifest): Promise<EditionRecord>;
   getEdition(editionId: EditionId): Promise<EditionRecord | null>;
-  listEditions(limit?: number): Promise<EditionRecord[]>;
+  listEditions(limit?: number, before?: EditionId): Promise<EditionRecord[]>;
   updateEditionState(editionId: EditionId, patch: EditionStateUpdate): Promise<EditionRecord | null>;
 
   // Rankings

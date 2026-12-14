@@ -20,8 +20,8 @@ tags:
 
 | 核验项 | 实测结论 | 系统架构落点 |
 |---|---|---|
-| Home Chat 连续直出与多段投递 | `--runs-in new --results-to chat` 的结果便笺路径上限 8,000 UTF-16 代码单元且仅留最后一条；`--runs-in chat` 在 Bot Home Chat 直接执行并保持完整上下文连续。`orca bot reply` 适用于 Slack / GitHub / Linear 事件线程 | **Orca 通道**：采用 `--bot <name> --runs-in chat` 直出 Home Chat，由 Bot 先经 `stage_edition_draft` 交接定稿落盘，再直接输出。<br>**多通道抽象**：Telegram / 飞书 / Webhook 通过 `segmentMarkdownForChannel` 主动分段投递 |
-| 2 分钟快讯零闲耗唤醒 | `orca automations create` 原生支持 `--trigger "*/2 * * * *"` + `--precheck <command>` + `--precheck-timeout <seconds>`；退出非 0 直接记为 `skipped_precheck`，零模型调用 | Server 端白名单硬规则入队候选；Orca 定时执行 `--precheck "node .../cli.js check-breaking"`，仅返回 `0` 时唤醒 Bot |
+| Home Chat 连续直出与多段投递 | `--runs-in new --results-to chat` 的结果便笺路径上限 8,000 UTF-16 代码单元且仅留最后一条；`--runs-in chat` 在 Bot Home Chat 直接执行并保持完整上下文连续。`orca bot reply` 适用于 Slack / GitHub / Linear 事件线程 | **Orca 通道**：采用 `--bot <name> --runs-in chat` 直出 Home Chat，Bot 交接定稿后完整输出工具返回的 `chatCopy`，下一轮归档并回读核实。<br>**多通道抽象**：Telegram / 飞书 / Webhook 通过 `segmentMarkdownForChannel` 主动分段投递 |
+| 2 分钟快讯零闲耗唤醒 | `orca automations create` 原生支持 `--trigger "*/2 * * * *"` + `--precheck <command>` + `--precheck-timeout <seconds>`；退出非 0 直接记为 `skipped_precheck`，零模型调用 | Server 端白名单硬规则入队候选；Orca 定时执行 `--precheck "node .../cli.js check-breaking --process"`，执行归档与回执核对，需核实候选、补编或输出补报时返回 `0` 唤醒 Bot |
 | 本人指令独立核验闭环 | `orca bot chats --bot <name> --json` 可定位 Home Chat；`orca agent read <id> --limit <n> --json` 可只读获取完整 `role: "user"` 原始消息 | `newsroom-mcp` 仅开放受控提案 `propose_action`；`newsroom-archive` 独立回读真实 `user` 消息核验后落盘（非 Orca 通道降级为 `newsroom approve`） |
 | 跨设备一键重建 Orca 集成 | Orca CLI 原生支持 `orca bot tools add` 与 `orca automations create` | `newsroom bootstrap-orca` 支持 dry-run 预览与一键重建 MCP 绑定和日程 |
 
@@ -53,7 +53,7 @@ orca-newsroom/
 │   └── vault-sync/                  # Git 同步 / S3 兼容对象存储同步（S3 / R2 / OSS）
 ├── apps/
 │   ├── newsroom-server/             # Fastify + PostgreSQL：定时采集与截稿调度、快照、账本、快讯去重与 API
-│   ├── newsroom-mcp/                # stdio MCP 服务：12 只读工具 + 2 受控交接工具
+│   ├── newsroom-mcp/                # stdio MCP 服务：13 只读工具 + 3 受控交接工具
 │   └── newsroom-archive/            # 归档引擎、事件时间线、原消息核验、B 方案补报与 `newsroom` CLI
 ├── skills/
 │   └── newsroom/                    # 主 Skill（SKILL.md + 8 个 workflows/ + 2 个 rules/ + 2 个 templates/）
@@ -74,7 +74,8 @@ orca-newsroom/
 ### 3.1 Server 端 PostgreSQL 核心账本（`newsroom` Schema，与 Miniflux `public` 隔离）
 
 - `client_leases`：单活主力机租约（`client_id`、`hostname`、`os`、`claimed_at`、`last_heartbeat_at`）。
-- `source_states`：各适配器游标、最近成功时间、连续失败与错误信息。
+- `source_states` 记录最近成功时间和错误信息。
+- `article_cursors` 保存每个适配器已完成入库的游标，分别处理新增分页和近期修订。
 - `articles`：候选文章与内容修订追踪（按 `source_adapter + external_id` 唯一）。
 - `editions`：期次清单、定稿 SHA-256、`archive_status`、`delivery_status`、`delivery_mode`。
 - `ranking_snapshots`：早晚全量榜单快照及缓存/上游限量标记。
@@ -85,7 +86,7 @@ orca-newsroom/
 ### 3.2 Client 端数据层（Linux / macOS）
 
 - **Obsidian 资讯仓库**：强制 **Unicode NFC 规范化** 与跨平台文件名清洗，默认经私有 Git 仓库或 S3 兼容对象存储跨机同步。
-- **本机 SQLite（`fts-cache.sqlite`）与受保护 Staging**：位于仓库外 `data_dir`；SQLite 仅作可重建检索缓存，换机执行 `newsroom init` / `newsroom sync` 即可全量重建。
+- 仓库外 `data_dir` 中的 `fts-cache.sqlite` 可由 Vault 重建，`archive-lock.sqlite` 用于进程互斥。迁移前需处理完 `staging/` 中的定稿、提案、核实结果和在途分段回执。
 
 ---
 
@@ -95,14 +96,15 @@ orca-newsroom/
 
 - [x] 核心包（`contracts` / `core` / `client-sdk`）与 3 类适配器（`sources` / `channels` / `vault-sync`）
 - [x] `newsroom-server`：PostgreSQL 迁移、分级 Token 鉴权、内置采集与截稿调度器、生产多阶段 Dockerfile、单机与云端双模 Compose
-- [x] `newsroom-mcp`：12 个只读检索工具 + `stage_edition_draft` + `propose_action`
+- [x] `newsroom-mcp`：13 个只读工具，包含 `get_pending_work`。受控交接使用 `stage_edition_draft`、`stage_breaking_decision` 和 `propose_action`
 - [x] `newsroom-archive`：Vault 骨架初始化与归档、事件时间线引擎、Orca 原消息防注入核验、`newsroom approve`、离线 B 方案补报与 `newsroom` CLI
 - [x] `skills/newsroom`（8 workflows / 2 rules / 2 templates）与 `presets/zh-dev`（7 套 Obsidian 模板 + OPML）
-- [x] 全套 TypeScript 严格类型检查与 39 项单元测试覆盖
+- [x] 全仓构建、严格类型检查、自动化回归与隔离联测。临时 PostgreSQL 验证了 150 条分页、空稿补编、自动归档、快讯和补报回执。Webhook 与 S3 使用本机测试端点。
 
 ### 4.2 上线部署实机验收项（目标主机环境执行）
 
 - [ ] 拉起 `deploy/single-host/` 或 `deploy/split-server/`，确认 Miniflux `CLEANUP_ARCHIVE_*_DAYS=-1` 生效且新增订阅旧文不误入当期早报。
 - [ ] 在主力机执行 `newsroom init --claim`、`newsroom bootstrap-orca --apply` 与 `newsroom doctor` 全绿通过。
 - [ ] 在真实 Orca Home Chat 跑通完整早晚报（含超 8,000 字符稿件无截断与早晚同口径榜单差值）。
+- [ ] 在目标通道检查真实回执和分段续发。S3 部署需用专用前缀验证增量上传与空目录恢复。
 - [ ] 在第二台 Linux 或 macOS 主机按 [migration-guide.md](./migration-guide.md) 完成冷迁移恢复演练。

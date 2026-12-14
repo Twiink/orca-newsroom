@@ -17,6 +17,6 @@
 3. **成稿与事件更新**：
    - 汇总白天已发重大快讯的最新结论与复盘链接，避免重复刷屏。
    - 对满足两期出现且有实质进展的事件，在 `event_updates` 中提交结构化时间线更新与稳定 `event_id`。
-4. **先受控暂存定稿，再在 Home Chat 输出**：
-   - 调用 `stage_edition_draft`（`complete_marker: true`）提交完整晚报定稿与 `event_updates`。
-   - 在 Orca Home Chat 输出完整晚报，并在末尾列出「明日关注」节点。
+4. **交接定稿并输出**。将「明日关注」节点写入定稿。按清单的原截稿时间核实资料，补编时沿用原期次。
+   - 调用 `stage_edition_draft`，提交完整正文、修订号、偏好版本、`event_updates` 和 `complete_marker: true`。发生版本冲突时先核对已有稿件。
+   - 若返回 `chatCopy`，在 Home Chat 独立原样输出整条消息，含末行期次与版本。返回 `null` 时交由归档程序处理，避免重复推送。

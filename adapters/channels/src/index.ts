@@ -11,7 +11,7 @@ const execFileAsync = promisify(execFile);
 export type ExecFileLike = (
   file: string,
   args: string[],
-  options?: { timeout?: number }
+  options?: { timeout?: number; maxBuffer?: number }
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export interface OrcaChatChannelOptions {
@@ -24,7 +24,7 @@ const ACTION_INTENT_PATTERNS: Record<ProposedActionKind, RegExp> = {
   collect: /(收藏|加入收藏|存到收藏|保存.*卡片|bookmark|collect)/i,
   save_research: /(保存.*专题|存成专题|专题研究|保存.*研究|save\s+research)/i,
   track_event: /(跟进|持续关注|追踪|建立时间线|track\s+event)/i,
-  update_preference: /(以后.*(关注|多看|少看|放最后|优先)|修改.*(偏好|关注)|调整.*(偏好|关注)|撤销.*偏好|preference)/i
+  update_preference: /^(?:请)?(?:以后|今后|从现在起)(?:重点关注|关注|多看|少看|优先(?:报道|关注)?|减少|增加)|^(?:请)?(?:修改|调整)(?:阅读偏好|关注主题)[：:]/i
 };
 
 interface BotChatsJson {
@@ -80,33 +80,45 @@ export class OrcaChatChannel implements DeliveryChannel {
     }
   }
 
+  private async readHomeChat(maxMessages: number) {
+    const chatsOut = await this.execFileImpl(
+      this.orcaCommand,
+      ["bot", "chats", "--bot", this.botName, "--json"],
+      { timeout: 10000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    const chatsJson = JSON.parse(chatsOut.stdout) as BotChatsJson;
+    const chats = chatsJson.result?.chats ?? [];
+    const homeChat = chats.find((c) => c.home && !c.closed);
+    if (!homeChat) {
+      throw new Error("No open Home Chat for this bot");
+    }
+    const limit = Math.min(Math.max(maxMessages, 3), 100);
+    const readOut = await this.execFileImpl(
+      this.orcaCommand,
+      ["agent", "read", `orca_session_id:${homeChat.id}`, "--limit", String(limit), "--json"],
+      { timeout: 10000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    const readJson = JSON.parse(readOut.stdout) as AgentReadJson;
+    if (!readJson.result?.entries) throw new Error("Missing Orca conversation");
+    return readJson.result.entries;
+  }
+
+  async hasAssistantMessage(markdown: string): Promise<boolean> {
+    const normalize = (s: string) => s.replace(/\r\n/g, "\n").trim();
+    const expected = normalize(markdown);
+    if (!expected) return false;
+    const entries = await this.readHomeChat(100);
+    return entries.some((entry) => entry.kind === "message" && entry.role === "assistant" &&
+      typeof entry.text === "string" && normalize(entry.text) === expected);
+  }
+
   async verifyLatestUserMessage(params: {
     expectedAction?: ProposedActionKind;
     expectedTarget: string;
     maxMessages?: number;
   }): Promise<{ verified: boolean; userMessageText?: string; reason?: string }> {
     try {
-      const chatsOut = await this.execFileImpl(
-        this.orcaCommand,
-        ["bot", "chats", "--bot", this.botName, "--json"],
-        { timeout: 10000 }
-      );
-      const chatsJson = JSON.parse(chatsOut.stdout) as BotChatsJson;
-      const chats = chatsJson.result?.chats ?? [];
-      const homeChat = chats.find((c) => c.home && !c.closed) ?? chats.find((c) => !c.closed);
-      if (!homeChat) {
-        return { verified: false, reason: `No open Home Chat found for bot "${this.botName}"` };
-      }
-
-      const limit = Math.min(Math.max(params.maxMessages ?? 12, 3), 50);
-      const readOut = await this.execFileImpl(
-        this.orcaCommand,
-        ["agent", "read", `orca_session_id:${homeChat.id}`, "--limit", String(limit), "--json"],
-        { timeout: 10000 }
-      );
-      const readJson = JSON.parse(readOut.stdout) as AgentReadJson;
-      const entries = readJson.result?.entries ?? [];
-
+      const entries = await this.readHomeChat(params.maxMessages ?? 12);
       // 仅提取真实用户消息，忽略所有 assistant 回复与 tool 输出
       const userMessages = entries
         .filter((e) => e.kind === "message" && e.role === "user" && typeof e.text === "string")
@@ -132,12 +144,17 @@ export class OrcaChatChannel implements DeliveryChannel {
 
       const targetNorm = normalizeForMatch(params.expectedTarget);
       const msgNorm = normalizeForMatch(latestUserMessage);
-      // 支持明确点名目标对象，或偏好变更场景下的泛化规则语句
-      const targetMatched =
-        targetNorm.length > 0 &&
-        (msgNorm.includes(targetNorm) ||
-          (params.expectedAction === "update_preference" &&
-            ACTION_INTENT_PATTERNS.update_preference.test(latestUserMessage)));
+      let targetMatched = targetNorm.length > 0 && msgNorm.includes(targetNorm);
+      if (params.expectedAction === "update_preference") {
+        // 只接受整句明确指令或其完整宾语，复合、转述、询问和否定留给人工确认。
+        const command = msgNorm.replace(/[。！!]$/, "");
+        const prefix = command.match(ACTION_INTENT_PATTERNS.update_preference)?.[0] ?? "";
+        const subject = command.slice(prefix.length);
+        const target = targetNorm.replace(/[。！!]$/, "");
+        targetMatched = Boolean(prefix && subject) && !/[？?，,；;。！!“”「」`]/u.test(command) &&
+          !/[\r\n]/.test(latestUserMessage) && !/(?:不要|取消|是否|能否|吗$|别再)/u.test(subject) &&
+          (target === subject || target === command);
+      }
 
       if (!targetMatched) {
         return {

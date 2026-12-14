@@ -1,8 +1,10 @@
+import { realpath } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { VaultSyncAdapter, VaultSyncResult } from "@orca-newsroom/contracts";
 
 export * from "./s3.js";
+export * from "./aws.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,10 +34,10 @@ export class GitVaultSyncAdapter implements VaultSyncAdapter {
 
   async healthCheck(vaultRoot: string): Promise<{ ok: boolean; details: string }> {
     try {
-      const { stdout } = await execFileAsync("git", ["-C", vaultRoot, "rev-parse", "--is-inside-work-tree"], {
+      const { stdout } = await execFileAsync("git", ["-C", vaultRoot, "rev-parse", "--show-toplevel"], {
         timeout: 5000
       });
-      const ok = stdout.trim() === "true";
+      const ok = (await realpath(stdout.trim())) === (await realpath(vaultRoot));
       return { ok, details: ok ? `Git repository ready at ${vaultRoot}` : "Not a git working tree" };
     } catch (error) {
       return {

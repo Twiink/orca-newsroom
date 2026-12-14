@@ -9,6 +9,7 @@ import {
   expandHomeDir,
   initWorkspace,
   loadNewsroomConfig,
+  saveNewsroomConfig,
   syncWorkspace,
   VaultArchiver
 } from "../src/index.js";
@@ -137,6 +138,9 @@ describe("newsroom-archive config, vault archiver, sync & Orca bootstrap", () =>
     const tmpRoot = await makeTempDir("newsroom-ws-");
     const configPath = path.join(tmpRoot, "newsroom.toml");
     const vaultPath = path.join(tmpRoot, "vault");
+    const isolated = await loadNewsroomConfig(path.resolve("config/newsroom.example.toml"));
+    isolated.client.dataDir = path.join(tmpRoot, "data");
+    await saveNewsroomConfig(configPath, isolated);
 
     const initRes = await initWorkspace({
       configPath,
@@ -147,7 +151,7 @@ describe("newsroom-archive config, vault archiver, sync & Orca bootstrap", () =>
     expect(initRes.indexedCount).toBeGreaterThanOrEqual(5);
 
     const cfg = await loadNewsroomConfig(configPath);
-    cfg.client.dataDir = path.join(tmpRoot, "data");
+    expect(cfg.client.dataDir).toBe(isolated.client.dataDir);
 
     const staging = new StagingQueue(cfg.client.dataDir);
     const md = "# 全球开发者日报 · 2026-12-13\n\n通过受控 Staging 归档。";
@@ -170,12 +174,23 @@ describe("newsroom-archive config, vault archiver, sync & Orca bootstrap", () =>
     expect(summary.archivedDrafts).toBe(1);
     expect(summary.indexedNotes).toBeGreaterThanOrEqual(6);
 
-    const plan = buildOrcaBootstrapPlan(cfg, { mcpCommand: "node /abs/newsroom-mcp.js" });
+    const note = path.join(vaultPath, "01-每日资讯/2026/12/2026-12-13 日报.md");
+    await fs.appendFile(note, "\n手写批注\n");
+    const local = { config: cfg, skipRemote: true, skipGitSync: true };
+    const unrelated = await syncWorkspace({ ...local, editionId: "2026-12-13-PM" });
+    expect(unrelated.archivedDrafts).toBe(0);
+    expect((await syncWorkspace(local)).archivedDrafts).toBe(0);
+    expect(await fs.readFile(note, "utf8")).toContain("手写批注");
+
+    const plan = buildOrcaBootstrapPlan(cfg, {
+      mcpCommand: "node /abs/newsroom-mcp.js", configPath: "/tmp/with spaces/newsroom.toml"
+    });
     expect(plan).toHaveLength(4);
     expect(plan[0]?.args).toContain("tools");
     expect(plan[1]?.args).toContain("--runs-in");
     expect(plan[1]?.args).toContain("chat");
     expect(plan[3]?.args).toContain("--precheck");
-    expect(plan[3]?.args).toContain("newsroom check-breaking");
+    expect(plan[0]?.args).toContain("node /abs/newsroom-mcp.js --config '/tmp/with spaces/newsroom.toml'");
+    expect(plan[3]?.args).toContain("newsroom check-breaking --process --config '/tmp/with spaces/newsroom.toml'");
   });
 });
