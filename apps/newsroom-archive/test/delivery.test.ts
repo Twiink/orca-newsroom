@@ -231,6 +231,29 @@ describe("Archive and acknowledged delivery", () => {
     expect(sent).toEqual(["通知"]);
   });
 
+  it("syncs unsynced briefs promptly during processPending even without a staged draft", async () => {
+    await store.saveBrief({
+      source: "iDaily",
+      channel: "开发",
+      issueId: "idaily-dev-1809",
+      revision: 1,
+      title: "开发",
+      publishedAt: null,
+      receivedAt: "2026-12-14T10:09:25.000Z",
+      contentHash: sha256Hex("# 开发\n\n- 摘要。"),
+      rawMarkdown: "# 开发\n\n- 摘要。",
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    const res = await processPending({ config, channel, client, precheck: true, skipGitSync: true });
+    expect(res.count).toBe(0);
+    const archived = await fs.readFile(
+      path.join(config.vault.path, "02-原始简报/2026/12/2026-12-14 1809 iDaily 开发.md"),
+      "utf8"
+    );
+    expect(archived).toContain("# 开发");
+    expect((await store.listBriefs({ unsyncedOnly: true }))).toHaveLength(0);
+  });
+
   it("stops the old machine when a new primary claims the lease", async () => {
     await stage(AM);
     await client.claimPrimaryLease({ clientId: "B", hostname: "test", os: "linux" });

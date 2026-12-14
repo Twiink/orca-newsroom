@@ -11,7 +11,7 @@
 1. **回查早报与日间增量**：
    - 调用 `get_watchlist`、`get_edition`（`YYYY-MM-DD-PM`）和 `get_report`（当日 `YYYY-MM-DD-AM`）。晚报已送达即结束。缺晚报清单就说明缺口，暂停交稿。仅缺早报时明确说明，继续编写当天晚报，省略无法核实的对照。
    - 逐条核对早报中标注的「今晚回看」与待确认事项：有新证据或更正时引用早报原句并标明变化；仅多出转载时合并来源不重复介绍。
-   - 根据 `manifest.editorial.sections` 用 `search_articles` 按 `edition_id`、`section` 和 `headlines_only=true` 逐栏分页。单独复查背景、政策期限和福利。按清单核对 `get_briefs` 实收简报。用 Follow Builders 核对作者原帖，按选稿规则补查 AIHOT。查归并证据和 `get_article` 原文，分清日间更新与早前资料。
+   - 根据 `manifest.editorial.sections` 用 `search_articles` 按 `edition_id`、`section` 和 `headlines_only=true` 逐栏分页。单独复查背景、政策期限和福利。按清单调用 `get_briefs`（传 `edition_id` 或分别按 `source` / `offset` 翻页）核对全部实收简报。用 Follow Builders 核对作者原帖，按选稿规则补查 AIHOT。查归并证据和 `get_article` 原文，分清日间更新与早前资料。
 2. **同口径早晚榜单比较**：
    - 用 `list_sources` 找与偏好和当期事件相关的榜种，按期次和 `board_id` 调用 `get_ranking`。针对值得回看的榜种调用 `compare_rankings`（`previous_edition_id=YYYY-MM-DD-AM`、`current_edition_id=YYYY-MM-DD-PM`）。快讯、最新动态与精选列表按内容归并新进展。
    - 仅当 `comparable: true` 时报告名次升降与指标差值；早间缺失或口径不同时如实说明不可比原因，不臆测日内峰值。

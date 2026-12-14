@@ -264,17 +264,24 @@ export class InMemoryLedgerStore implements LedgerStore {
     source?: string;
     channel?: string;
     unsyncedOnly?: boolean;
+    since?: string;
+    until?: string;
     limit?: number;
+    offset?: number;
   }): Promise<BriefRecord[]> {
+    const offset = Math.max(params.offset ?? 0, 0);
+    const limit = params.limit ?? 50;
     return [...this.briefs.values()]
       .filter((b) => {
         if (params.source && b.source !== params.source) return false;
         if (params.channel && b.channel !== params.channel) return false;
         if (params.unsyncedOnly && b.syncedAt !== null) return false;
+        if (params.since && Date.parse(b.receivedAt) < Date.parse(params.since)) return false;
+        if (params.until && Date.parse(b.receivedAt) > Date.parse(params.until)) return false;
         return true;
       })
-      .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt))
-      .slice(0, params.limit ?? 50);
+      .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.issueId.localeCompare(a.issueId))
+      .slice(offset, offset + limit);
   }
 
   async markBriefSynced(

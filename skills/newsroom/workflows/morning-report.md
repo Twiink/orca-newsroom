@@ -11,7 +11,7 @@
 1. **读取当期上下文与偏好**：
    - 调用 `get_watchlist` 获取最新生效的 `关注主题.md`、`阅读偏好.md` 与个人补充。
    - 调用 `get_edition` 获取当期 `YYYY-MM-DD-AM` 清单，记录覆盖来源数、候选总数与缺失来源。已送达即结束。缺清单就说明缺口，暂停交稿。
-   - 调用 `get_briefs` 读取隔夜实收简报全文；调用 `get_report` 读取上一期晚报；调用 `get_event_timeline` 检索未结事件。
+   - 调用 `get_briefs`（传 `edition_id` 或分别按 `source` / `offset` 翻页）读取隔夜全部实收简报；调用 `get_report` 读取上一期晚报；调用 `get_event_timeline` 检索未结事件。
 2. **分批核实原文（绝不漏读末页）**：
    - 根据 `manifest.editorial.sections` 用 `search_articles` 按 `edition_id`、`section` 和 `headlines_only=true` 分页扫描。单独复查背景、政策期限和福利。优先发现隔夜的新发布、实测、工程复盘和今天要处理的变化。上一期已经报道的事实只写新进展。
    - 对入选条目检查归并证据，用 `get_article`、`get_evidence` 和官方原文核实。用 Follow Builders 核对作者原帖，按选稿规则补查 AIHOT。

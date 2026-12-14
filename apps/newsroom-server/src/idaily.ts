@@ -56,6 +56,14 @@ function publicationTime(value: string | undefined): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
+function inferChannel(title: string, defaultChannel: string): string {
+  const trimmed = title.replace(/\s*\r?\n\s*/g, " ").trim();
+  if (!trimmed || trimmed.length > 24 || /(?:简报|早报|晚报|日报)$|\d{4}[-年/]/.test(trimmed)) {
+    return defaultChannel;
+  }
+  return trimmed;
+}
+
 export function parseIdailyWebhook(
   body: unknown,
   defaultChannel: string
@@ -86,7 +94,7 @@ export function parseIdailyWebhook(
   const suppliedTitle = firstText(records, ["title", "subject", "name"]);
   const markdownTitle = /^#{1,3}\s+([^\n]{1,240})/u.exec(content)?.[1]?.trim();
   const title = suppliedTitle ?? markdownTitle ?? "iDaily 每日简报";
-  const channel = firstText(records, ["channel", "category", "topic"]) ?? defaultChannel;
+  const channel = firstText(records, ["channel", "category", "topic"]) ?? inferChannel(title, defaultChannel);
   const issueId = firstText(records, ["issueId", "issue_id", "digestId", "digest_id", "briefId", "brief_id", "id"]);
   const publishedAt = publicationTime(firstText(records, ["publishedAt", "published_at", "publishTime", "publish_time", "timestamp"]));
   return {

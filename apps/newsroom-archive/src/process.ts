@@ -69,7 +69,10 @@ export async function processPending(options: ProcessOptions) {
 
     const staged = await new StagingQueue(config.client.dataDir).listStagedDrafts();
     const blocked = new Set<EditionId>();
-    if (staged.some((s) => !reserved.has(s.draft.editionId))) {
+    const hasPendingDrafts = staged.some((s) => !reserved.has(s.draft.editionId));
+    const hasUnsyncedBriefs = !hasPendingDrafts &&
+      (await client.listBriefs({ unsyncedOnly: true, limit: 1 })).briefs.length > 0;
+    if (hasPendingDrafts || hasUnsyncedBriefs) {
       await syncWorkspace({
         config, client, skipGitSync: options.skipGitSync, onDraftFailure: (id) => blocked.add(id)
       });

@@ -251,7 +251,7 @@ export class NewsroomScheduler {
 
     const [{ items, stats, sources }, briefs, rankings] = await Promise.all([
       readEditorialWindow(this.store, windowStart, windowEnd),
-      this.store.listBriefs({ limit: 100 }),
+      this.store.listBriefs({ since: windowStart, until: windowEnd, limit: 500 }),
       this.store.getRankingSnapshots({ editionId, limit: 100 })
     ]);
 

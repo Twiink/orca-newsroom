@@ -73,6 +73,73 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
     }
   });
 
+  it("paginates get_briefs and filters by edition_id and headlines_only", async () => {
+    const requests: URL[] = [];
+    const serverClient = new NewsroomServerClient({
+      baseUrl: "https://example.invalid",
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        requests.push(url);
+        if (url.pathname.endsWith("/editions/2026-12-14-PM")) {
+          return Response.json({
+            editionId: "2026-12-14-PM",
+            manifest: {
+              windowStart: "2026-12-14T00:45:00.000Z",
+              windowEnd: "2026-12-14T12:45:00.000Z",
+              briefIssueIds: ["idaily-dev"]
+            }
+          });
+        }
+        return Response.json({
+          briefs: [
+            {
+              source: "iDaily", channel: "开发", issueId: "idaily-dev", revision: 1, title: "开发",
+              publishedAt: null, receivedAt: "2026-12-14T10:09:25.000Z", contentHash: "h1",
+              rawMarkdown: "# 开发\n\n- 重点条目", tags: [], syncedAt: null
+            },
+            {
+              source: "iDaily", channel: "娱乐", issueId: "idaily-other", revision: 1, title: "娱乐",
+              publishedAt: null, receivedAt: "2026-12-14T10:08:38.000Z", contentHash: "h2",
+              rawMarkdown: "# 娱乐\n\n- 忽略", tags: [], syncedAt: null
+            }
+          ],
+          count: 2,
+          hasMore: true,
+          nextOffset: 50
+        });
+      }
+    });
+    const server = createNewsroomMcpServer({ serverClient, dataDir: await makeTempDir("newsroom-mcp-briefs-") });
+    const client = new Client({ name: "test-client", version: "0.1.0" });
+    const [left, right] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(right), client.connect(left)]);
+    try {
+      const res = await client.callTool({
+        name: "get_briefs",
+        arguments: { edition_id: "2026-12-14-PM", headlines_only: true, limit: 100, offset: 0 }
+      });
+      expect(res.isError).toBeFalsy();
+      const body = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+      expect(body).toMatchObject({
+        count: 1,
+        hasMore: true,
+        nextOffset: 50,
+        briefs: [{ issueId: "idaily-dev", summary: "# 开发 - 重点条目" }]
+      });
+      expect(body.briefs[0].rawMarkdown).toBeUndefined();
+      expect(requests[1]?.pathname).toBe("/api/v1/briefs");
+      expect(Object.fromEntries(requests[1]!.searchParams)).toEqual({
+        since: "2026-12-14T00:45:00.000Z",
+        until: "2026-12-14T12:45:00.000Z",
+        limit: "100",
+        offset: "0"
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("shares the CLI config, stages verified candidates and suppresses duplicate chat copies", async () => {
     const root = await makeTempDir("newsroom-mcp-config-");
     const configPath = path.join(root, "test.toml");

@@ -116,6 +116,34 @@ describe("newsroom-server auth, leases, ledger & API", () => {
         expect.objectContaining({ title: "表单简报" }),
         expect.objectContaining({ title: "当日简报", rawMarkdown: "# 当日简报\n\n段落正文。\n" })
       ]));
+
+      for (const topic of ["开发", "政务", "OpenAI"]) {
+        const body = new URLSearchParams({ title: topic, content: `# ${topic}\n\n- 摘要条目。` }).toString();
+        const topicRes = await app.inject({
+          method: "POST", url,
+          headers: { ...headers, "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+          payload: body
+        });
+        expect(topicRes.statusCode).toBe(200);
+      }
+      const datedBody = new URLSearchParams({
+        title: "2026年12月14日 早报（测试）",
+        content: "# 2026年12月14日 早报（测试）\n\n- 测试条目。"
+      }).toString();
+      expect((await app.inject({
+        method: "POST", url,
+        headers: { ...headers, "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+        payload: datedBody
+      })).statusCode).toBe(200);
+
+      const devBriefs = await app.inject({ url: "/api/v1/briefs?source=iDaily&channel=%E5%BC%80%E5%8F%91" });
+      expect(devBriefs.json().count).toBe(1);
+      expect(devBriefs.json().briefs[0]).toMatchObject({ channel: "开发", title: "开发" });
+
+      const page1 = await app.inject({ url: "/api/v1/briefs?source=iDaily&limit=4&offset=0" });
+      expect(page1.json()).toMatchObject({ count: 4, hasMore: true, nextOffset: 4 });
+      const page2 = await app.inject({ url: "/api/v1/briefs?source=iDaily&limit=4&offset=4" });
+      expect(page2.json()).toMatchObject({ count: 3, hasMore: false });
     } finally {
       await app.close();
     }

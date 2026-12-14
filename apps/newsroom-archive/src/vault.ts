@@ -74,8 +74,51 @@ function originalMarkdown(body: string, meta: Record<string, unknown>): string |
   return candidates.find((s) => s.trim() && sha256Hex(s) === meta["content_sha256"]) ?? null;
 }
 
+function zonedDateAndHhmm(isoTimestamp: string, timeZone = "Asia/Shanghai"): { dateIso: string; hhmm: string } {
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) {
+    const dateIso = isoTimestamp.slice(0, 10) || "2026-01-01";
+    const hhmm = isoTimestamp.slice(11, 16).replace(":", "") || "0000";
+    return { dateIso, hhmm };
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(new Date(ms));
+  const map = new Map(parts.map((p) => [p.type, p.value]));
+  const dateIso = `${map.get("year")}-${map.get("month")}-${map.get("day")}`;
+  const hour = map.get("hour") === "24" ? "00" : (map.get("hour") ?? "00");
+  const minute = map.get("minute") ?? "00";
+  return { dateIso, hhmm: `${hour}${minute}` };
+}
+
 export class VaultArchiver {
   constructor(private readonly vaultRoot: string) {}
+
+  private async briefFileStatus(fullPath: string, brief: BriefDocument): Promise<"missing" | "same" | "other"> {
+    let existingRaw: string;
+    try {
+      existingRaw = await fs.readFile(fullPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+      throw error;
+    }
+    const parsed = parseMarkdownNote(existingRaw);
+    if (
+      parsed.frontmatter["kind"] === "brief" &&
+      parsed.frontmatter["source"] === brief.source &&
+      parsed.frontmatter["issue_id"] === brief.issueId &&
+      Number(parsed.frontmatter["revision"]) === brief.revision
+    ) {
+      return "same";
+    }
+    return "other";
+  }
 
   async readReport(editionId: EditionId) {
     const full = resolveSafeVaultPath(this.vaultRoot, reportPath(editionId));
@@ -187,18 +230,44 @@ export class VaultArchiver {
   }
 
   /**
-   * 按实际收件频道与期次原子归档原始简报，修订版独立命名不覆盖旧版。
+   * 按实际收件频道与期次原子归档原始简报，修订版独立命名不覆盖旧版，同分钟不同简报自动消歧防覆盖。
    */
-  async archiveBrief(brief: BriefDocument): Promise<{ relativePath: string }> {
-    const dateIso = (brief.publishedAt ?? brief.receivedAt).slice(0, 10);
+  async archiveBrief(brief: BriefDocument, timeZone = "Asia/Shanghai"): Promise<{ relativePath: string }> {
+    const { dateIso, hhmm } = zonedDateAndHhmm(brief.publishedAt ?? brief.receivedAt, timeZone);
     const [year = "2026", month = "01"] = dateIso.split("-");
-    const hhmm = (brief.publishedAt ?? brief.receivedAt).slice(11, 16).replace(":", "") || "0000";
     const safeSource = sanitizeFilenameSegment(brief.source, 32);
     const safeChannel = sanitizeFilenameSegment(brief.channel, 32);
     const revSuffix = brief.revision > 1 ? ` (修订${brief.revision})` : "";
-    const fileName = `${dateIso} ${hhmm} ${safeSource} ${safeChannel}${revSuffix}.md`;
-    const relativePath = `02-原始简报/${year}/${month}/${fileName}`;
-    const fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);
+
+    const candidates: string[] = [`${dateIso} ${hhmm} ${safeSource} ${safeChannel}${revSuffix}.md`];
+    const trimmedTitle = brief.title.trim();
+    if (trimmedTitle && trimmedTitle.length <= 32) {
+      const safeTitle = sanitizeFilenameSegment(trimmedTitle, 32);
+      if (safeTitle !== safeChannel) {
+        candidates.push(`${dateIso} ${hhmm} ${safeSource} ${safeTitle}${revSuffix}.md`);
+      }
+    }
+    const issueTag = sanitizeFilenameSegment(
+      brief.issueId.replace(/^[a-z0-9-]+-/i, "").slice(0, 12) || sha256Hex(brief.issueId).slice(0, 8),
+      16
+    );
+    candidates.push(`${dateIso} ${hhmm} ${safeSource} ${safeChannel} (${issueTag})${revSuffix}.md`);
+    candidates.push(
+      `${dateIso} ${hhmm} ${safeSource} ${safeChannel} (${sha256Hex(brief.issueId).slice(0, 12)})${revSuffix}.md`
+    );
+
+    let relativePath = `02-原始简报/${year}/${month}/${candidates[0]}`;
+    let fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);
+    for (const fileName of candidates) {
+      const rel = `02-原始简报/${year}/${month}/${fileName}`;
+      const full = resolveSafeVaultPath(this.vaultRoot, rel);
+      const status = await this.briefFileStatus(full, brief);
+      if (status !== "other") {
+        relativePath = rel;
+        fullPath = full;
+        break;
+      }
+    }
 
     const content = stringifyMarkdownNote(
       {
@@ -207,6 +276,7 @@ export class VaultArchiver {
         source: brief.source,
         channel: brief.channel,
         issue_id: brief.issueId,
+        title: brief.title,
         published_at: brief.publishedAt ?? null,
         received_at: brief.receivedAt,
         revision: brief.revision,

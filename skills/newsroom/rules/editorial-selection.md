@@ -13,7 +13,7 @@
 ## 把时间和事件核准
 
 - `new` 核对发布时间及实际发生时间。`revision` 逐条比较旧说法，只保留实质变化。`date_only` 仅知日期，不推断早晚。`undated` 必须补查时间。`backfill` 是较早发布的资料，可用于复盘、长读和仍在窗口内的征求意见或福利截止提醒，须标原日期和本期新增价值。不能把首次抓到当作刚发布。
-- 对照 `manifest.briefIssueIds`，用 `get_briefs` 按来源或频道核对实收简报。AIHOT 先看已采集文章和日报，实时补查先用 AIHOT MCP，工具不可用时使用 `aihot` Skill。用 `follow-builders` Skill 核对截稿前的作者原帖、博客和播客，保留作者、时间、原链与样本局限。聚合稿和热度均只作线索。
+- 对照 `manifest.briefIssueIds`，用 `get_briefs`（可传 `edition_id`、`source`、`channel`、`headlines_only=true`、`limit` 最高 200，若 `hasMore=true` 按 `nextOffset` 翻页）核对全部实收简报。iDaily 等简报若只含摘要而无原文 URL，须通过已采集文章或一手官网补齐直达原文链接后再入稿。AIHOT 先看已采集文章和日报，实时补查先用 AIHOT MCP，工具不可用时使用 `aihot` Skill。用 `follow-builders` Skill 核对截稿前的作者原帖、博客和播客，保留作者、时间、原链与样本局限。聚合稿和热度均只作线索。
 - GitHub 官方博客订阅包含各栏目。每期补查 [GitHub Engineering](https://blog.github.com/engineering/)，核对架构、基础设施和可靠性文章的发布日期与原文，和博客、Changelog 及前期长读去重。专栏无法访问时注明缺口。
 - 按 `kind=ranking` 和 `kind=official_api` 分别调用 `list_sources` 选榜种，后者含 Hacker News 官方榜与国内官网。按期次和 `board_id` 读 `get_ranking`，覆盖相关技术、社会和福利榜。同一公告在榜单、作者动态、RSS、AIHOT 和每日简报里出现，正文归为一件事，保留能补充事实的原始证据。存在争议时列明证据各自支持什么。
 

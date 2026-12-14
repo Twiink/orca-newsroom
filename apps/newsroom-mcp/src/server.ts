@@ -321,17 +321,55 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
   server.registerTool(
     "get_briefs",
     {
-      description: "只读：依来源或频道查询 iDaily、AIHOT 日报等原始简报全文及修订版本。",
+      description:
+        "只读：依来源、频道或期次分页查询 iDaily、AIHOT 日报等原始简报与修订版本。数量较多时可用 headlines_only=true 浏览目录，或按 source / offset 翻页避免遗漏。",
       inputSchema: {
         source: z.string().optional(),
         channel: z.string().optional(),
-        limit: z.number().int().min(1).max(50).optional()
+        edition_id: z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/).optional(),
+        since: z.string().optional(),
+        until: z.string().optional(),
+        headlines_only: z.boolean().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional()
       }
     },
-    async ({ source, channel, limit }) => {
+    async ({ source, channel, edition_id, since, until, headlines_only, limit, offset }) => {
       try {
-        const res = await client.listBriefs({ source, channel, limit: limit ?? 20 });
-        return okJson(res);
+        let effectiveSince = since;
+        let effectiveUntil = until;
+        let manifestIssueIds: Set<string> | undefined;
+        if (edition_id) {
+          const edition = await client.getEdition(edition_id as EditionId);
+          effectiveSince ??= edition.manifest.windowStart;
+          effectiveUntil ??= edition.manifest.windowEnd;
+          manifestIssueIds = new Set(edition.manifest.briefIssueIds);
+        }
+        const pageLimit = limit ?? 50;
+        const pageOffset = offset ?? 0;
+        const res = await client.listBriefs({
+          source,
+          channel,
+          since: effectiveSince,
+          until: effectiveUntil,
+          limit: pageLimit,
+          offset: pageOffset
+        });
+        const matched = manifestIssueIds
+          ? res.briefs.filter((b) => manifestIssueIds.has(b.issueId))
+          : res.briefs;
+        const briefs = headlines_only
+          ? matched.map(({ rawMarkdown, ...rest }) => ({
+              ...rest,
+              summary: rawMarkdown.replace(/\s+/g, " ").trim().slice(0, 220)
+            }))
+          : matched;
+        return okJson({
+          briefs,
+          count: briefs.length,
+          hasMore: Boolean(res.hasMore),
+          ...(res.nextOffset !== undefined ? { nextOffset: res.nextOffset } : {})
+        });
       } catch (err) {
         return errJson("briefs_fetch_failed", err instanceof Error ? err.message : String(err));
       }

@@ -157,16 +157,25 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   if (!options.skipRemote) {
     await verifyPrimary(config, client);
     // 1. Sync unsynced raw briefs -> archive -> ack-sync
-    const { briefs } = await client.listBriefs({ unsyncedOnly: true, limit: 100 });
-    for (const brief of briefs) {
-      await archiver.archiveBrief(brief);
-      await client.ackBriefSync({
-        source: brief.source,
-        channel: brief.channel,
-        issueId: brief.issueId,
-        revision: brief.revision
-      });
-      archivedBriefs += 1;
+    const syncedBriefKeys = new Set<string>();
+    for (;;) {
+      const { briefs } = await client.listBriefs({ unsyncedOnly: true, limit: 100 });
+      let progress = 0;
+      for (const brief of briefs) {
+        const briefKey = `${brief.source}::${brief.channel}::${brief.issueId}::${brief.revision}`;
+        if (syncedBriefKeys.has(briefKey)) continue;
+        syncedBriefKeys.add(briefKey);
+        await archiver.archiveBrief(brief, config.general.timezone);
+        await client.ackBriefSync({
+          source: brief.source,
+          channel: brief.channel,
+          issueId: brief.issueId,
+          revision: brief.revision
+        });
+        archivedBriefs += 1;
+        progress += 1;
+      }
+      if (briefs.length < 100 || progress === 0) break;
     }
 
     // 2. Sync rankings for requested or latest edition

@@ -112,7 +112,15 @@ export interface LedgerStore {
 
   // Briefs
   saveBrief(brief: BriefDocument): Promise<{ record: BriefRecord; created: boolean }>;
-  listBriefs(params: { source?: string; channel?: string; unsyncedOnly?: boolean; limit?: number }): Promise<BriefRecord[]>;
+  listBriefs(params: {
+    source?: string;
+    channel?: string;
+    unsyncedOnly?: boolean;
+    since?: string;
+    until?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<BriefRecord[]>;
   markBriefSynced(source: string, channel: string, issueId: string, revision: number): Promise<boolean>;
 
   // Breaking News Candidates & Deduplicated Deliveries

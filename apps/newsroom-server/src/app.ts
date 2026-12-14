@@ -24,6 +24,15 @@ export interface BuildServerOptions {
 }
 
 const EDITION_ID_SCHEMA = z.string().regex(/^\d{4}-\d{2}-\d{2}-(AM|PM)$/);
+const BriefQuerySchema = z.object({
+  source: z.string().optional(),
+  channel: z.string().optional(),
+  unsyncedOnly: z.enum(["true", "false"]).optional(),
+  since: z.string().datetime({ offset: true }).optional(),
+  until: z.string().datetime({ offset: true }).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0)
+});
 const EditorialQuerySchema = z.object({
   editionId: EDITION_ID_SCHEMA.optional(),
   since: z.string().datetime({ offset: true }).optional(),
@@ -278,15 +287,29 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
     return compareRankingSnapshots(prevList[0], currList[0]);
   });
 
-  app.get("/api/v1/briefs", { preHandler: requireScope("read") }, async (request) => {
-    const q = request.query as Record<string, string | undefined>;
-    const briefs = await store.listBriefs({
-      source: q["source"],
-      channel: q["channel"],
-      unsyncedOnly: q["unsyncedOnly"] === "true",
-      limit: q["limit"] ? Math.min(Math.max(Number(q["limit"]), 1), 100) : 50
+  app.get("/api/v1/briefs", { preHandler: requireScope("read") }, async (request, reply) => {
+    const parsed = BriefQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_brief_query", issues: parsed.error.issues });
+    }
+    const { source, channel, unsyncedOnly, since, until, limit, offset } = parsed.data;
+    const rows = await store.listBriefs({
+      source,
+      channel,
+      unsyncedOnly: unsyncedOnly === "true",
+      since,
+      until,
+      limit: limit + 1,
+      offset
     });
-    return { briefs, count: briefs.length };
+    const hasMore = rows.length > limit;
+    const briefs = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      briefs,
+      count: briefs.length,
+      hasMore,
+      ...(hasMore ? { nextOffset: offset + briefs.length } : {})
+    };
   });
 
   app.get("/api/v1/breaking/pending", { preHandler: requireScope("read") }, async (request) => {
@@ -394,7 +417,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
     const info = parseEditionId(parsed.data.editionId);
     const [{ items, stats, sources }, briefs, rankings] = await Promise.all([
       readEditorialWindow(store, parsed.data.windowStart, parsed.data.windowEnd),
-      store.listBriefs({ limit: 100 }),
+      store.listBriefs({ since: parsed.data.windowStart, until: parsed.data.windowEnd, limit: 500 }),
       store.getRankingSnapshots({ editionId: info.editionId, limit: 100 })
     ]);
 

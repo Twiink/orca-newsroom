@@ -182,13 +182,19 @@ export class NewsroomServerClient {
     source?: string;
     channel?: string;
     unsyncedOnly?: boolean;
+    since?: string;
+    until?: string;
     limit?: number;
-  } = {}): Promise<{ briefs: ServerBriefRecord[]; count: number }> {
+    offset?: number;
+  } = {}): Promise<{ briefs: ServerBriefRecord[]; count: number; hasMore?: boolean; nextOffset?: number }> {
     const query = new URLSearchParams();
     if (params.source) query.set("source", params.source);
     if (params.channel) query.set("channel", params.channel);
     if (params.unsyncedOnly) query.set("unsyncedOnly", "true");
+    if (params.since) query.set("since", params.since);
+    if (params.until) query.set("until", params.until);
     if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.offset !== undefined) query.set("offset", String(params.offset));
     const qs = query.toString();
     return await this.request("GET", `/api/v1/briefs${qs ? `?${qs}` : ""}`);
   }

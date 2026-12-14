@@ -83,6 +83,49 @@ describe("newsroom-archive config, vault archiver, sync & Orca bootstrap", () =>
     expect(b1.relativePath).not.toBe(b2.relativePath);
     expect(b2.relativePath).toContain("(修订2)");
 
+    // Same-minute briefs sharing source/channel with different issueIds must never overwrite each other
+    const sameMinA = await archiver.archiveBrief({
+      source: "iDaily",
+      channel: "人工智能",
+      issueId: "idaily-same-min-a",
+      revision: 1,
+      title: "开发",
+      publishedAt: null,
+      receivedAt: "2026-12-14T10:09:18.090Z",
+      contentHash: sha256Hex("dev"),
+      rawMarkdown: "# 开发\n\n开发条。",
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    const sameMinB = await archiver.archiveBrief({
+      source: "iDaily",
+      channel: "人工智能",
+      issueId: "idaily-same-min-b",
+      revision: 1,
+      title: "政务",
+      publishedAt: null,
+      receivedAt: "2026-12-14T10:09:42.258Z",
+      contentHash: sha256Hex("gov"),
+      rawMarkdown: "# 政务\n\n政务条。",
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    const sameMinReplay = await archiver.archiveBrief({
+      source: "iDaily",
+      channel: "人工智能",
+      issueId: "idaily-same-min-a",
+      revision: 1,
+      title: "开发",
+      publishedAt: null,
+      receivedAt: "2026-12-14T10:09:18.090Z",
+      contentHash: sha256Hex("dev"),
+      rawMarkdown: "# 开发\n\n开发条。",
+      tags: ["资料/原始简报", "来源/iDaily"]
+    });
+    expect(sameMinA.relativePath).toContain("1809");
+    expect(sameMinB.relativePath).not.toBe(sameMinA.relativePath);
+    expect(sameMinReplay.relativePath).toBe(sameMinA.relativePath);
+    expect(await fs.readFile(path.join(vaultRoot, sameMinA.relativePath), "utf8")).toContain("开发条");
+    expect(await fs.readFile(path.join(vaultRoot, sameMinB.relativePath), "utf8")).toContain("政务条");
+
     // Archive morning + evening rankings with comparable diff table
     const amSnap: RankingBoardSnapshot = {
       snapshotId: "ranking-2026-12-13-am",

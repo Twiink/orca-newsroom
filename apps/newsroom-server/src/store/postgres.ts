@@ -638,7 +638,10 @@ export class PostgresLedgerStore implements LedgerStore {
     source?: string;
     channel?: string;
     unsyncedOnly?: boolean;
+    since?: string;
+    until?: string;
     limit?: number;
+    offset?: number;
   }): Promise<BriefRecord[]> {
     const conds: string[] = [];
     const vals: unknown[] = [];
@@ -653,11 +656,19 @@ export class PostgresLedgerStore implements LedgerStore {
     if (params.unsyncedOnly) {
       conds.push("synced_at is null");
     }
+    if (params.since) {
+      vals.push(params.since);
+      conds.push(`received_at >= $${vals.length}`);
+    }
+    if (params.until) {
+      vals.push(params.until);
+      conds.push(`received_at <= $${vals.length}`);
+    }
     const where = conds.length > 0 ? `where ${conds.join(" and ")}` : "";
-    vals.push(params.limit ?? 50);
+    vals.push(params.limit ?? 50, Math.max(params.offset ?? 0, 0));
 
     const res = await this.pool.query(
-      `select * from newsroom.briefs ${where} order by received_at desc limit $${vals.length}`,
+      `select * from newsroom.briefs ${where} order by received_at desc, id desc limit $${vals.length - 1} offset $${vals.length}`,
       vals
     );
     return res.rows.map((r) => ({
