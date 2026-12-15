@@ -25,11 +25,11 @@
 
 ### 3. 分章节增量撰稿（写入 Obsidian 完整早报）
 - 依照 [输出模板](../templates/report-output.md) 的早报分章表，**分批多次调用 `write_edition_section`**（建议按板块调用 6–9 次：`header` → `dev_ai_security` → `follow_builders` → `open_source` → `overseas_community` → `world_tech_finance` → `benefits` → `idaily_panorama` → `closing`），确保每一章都写深写透，不因单次输出上限而阉割细节。
-- **人味化编辑写作**：严禁在每条后机械贴 `**怎么看**` / `**为什么值得试**` / `**推荐理由**` 标签，判断与提醒自然融进句子，开源项目交替不同切入点，重要持续事件主段落末尾附 `^ev-<slug>` 并在对应章节提交 `event_updates`。
+- **人味化编辑写作**：严禁在每条后机械贴 `**怎么看**` / `**为什么值得试**` / `**推荐理由**` 标签，判断与提醒自然融进句子，开源项目交替不同切入点并在写 `open_source` 章节时同步传入结构化 `open_source_picks`。仅对跨越多天、持续演进的重大事件（通常 0–4 条）提交 `event_updates` 并附 `^ev-<slug>`，更新已有事件前先查 `get_event_timeline` 复用既有 `ev-` 标识。
 - 正文保持清晰自然的专栏语态，不写 `(08:45 快照)`、`（Asia/Shanghai）`、AI 公文套话或工具名；采集统计与缺口统一写入文末默认折叠的 `> [!info]- 附录：本期数据覆盖与核验说明`。
 - 写完所有章节后，可调用 `get_edition_draft_status` 复查已写章节清单与字数。
 
 ### 4. 组装定稿并输出 Home Chat 精华摘要
 - 撰写 **1,500–2,500 字** 的 `chat_summary`（严格按输出模板第三节：全程用 `### 小标题` + 短条目列表，严禁长段落文字砖块；「其他领域速览（iDaily 精选）」挑 6–10 条主报告未覆盖的具体事实与数字按 3–4 大类列出，绝不空洞报菜名；所有 URL 逐字复制自完整正文、来源名与域名一致；不含 `^ev-` 锚点与机器尾注，无需手写完整报告链接）。
-- 调用 `finalize_edition_draft`（`complete_marker: true`），提交当期 `edition_id`、修订号、偏好版本与 `chat_summary`（工具会自动合并全部章节并在摘要末尾拼接 Obsidian 打开链接与本地文件路径）。如遇版本冲突先核对已有稿件。
+- 调用 `finalize_edition_draft`（`complete_marker: true`），提交当期 `edition_id`、修订号、偏好版本、核心实体 `tags`（5–10 个，如 `公司/OpenAI`、`技术/Rust`）与 `chat_summary`（工具会自动合并全部章节、在正文顶部插入翻刊导航栏，并在摘要末尾拼接 Obsidian 打开链接与本地文件路径）。如遇版本冲突先核对已有稿件。
 - 若返回非空 `chatCopy`，在 Home Chat 中作为一条独立消息**原样输出**；若返回 `null`，交由归档程序处理，避免重复推送。

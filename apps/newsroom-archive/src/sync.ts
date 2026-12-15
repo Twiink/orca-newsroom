@@ -228,6 +228,9 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
             ...ev, editionId: id, occurredAt: draft.finalizedAt
           });
         }
+        if (draft.openSourcePicks?.length) {
+          await archiver.appendOpenSourcePicks(id, draft.openSourcePicks);
+        }
       }
       if (remote && (remote.archiveStatus !== "archived" || remote.draftSha256 !== res.contentSha256 ||
           remote.draftRevision !== draft.revision)) {
@@ -262,6 +265,16 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
       blocked.add(id);
       options.onDraftFailure(id);
     }
+  }
+
+  // 4b. 自动归档超过 14 天无更新的休眠事件，并刷新首页导航
+  await events.archiveStaleEvents();
+  const latestDraftDate = [...latest.values()]
+    .map((item) => item.draft.editionId.slice(0, 10))
+    .sort()
+    .at(-1);
+  if (latestDraftDate) {
+    await archiver.updateHomeIndex(latestDraftDate);
   }
 
   // 5. Rebuild local FTS cache

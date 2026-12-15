@@ -12,10 +12,13 @@ import {
   findDriftedSummaryUrls,
   formatChatSummaryWithLinks,
   Handoff,
+  normalizeEventId,
   normalizeNestedWikilinks,
+  normalizeReportTags,
   type PendingWork,
   parseEditionId,
   parseMarkdownNote,
+  prependEditionNavBar,
   resolveSafeVaultPath,
   sha256Hex,
   StagingQueue,
@@ -552,12 +555,23 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     evidenceUrls: z.array(z.string().url())
   });
 
+  const openSourcePickSchema = z.object({
+    name: z.string().trim().min(1),
+    repoUrl: z.string().url(),
+    language: z.string().trim().optional(),
+    stars: z.string().trim().optional(),
+    summary: z.string().trim().min(1),
+    category: z.string().trim().optional()
+  });
+
   const stageCompleteDraft = async (params: {
     editionId: EditionId;
     revision: number;
     preferenceRevision: string;
     markdown: string;
     chatSummary?: string;
+    tags?: string[];
+    openSourcePicks?: Array<z.infer<typeof openSourcePickSchema>>;
     eventUpdates: Array<z.infer<typeof eventUpdateSchema>>;
     completeMarker: true;
   }) => {
@@ -568,6 +582,14 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         return { driftedUrls: drifted };
       }
     }
+    const parsedEdition = parseEditionId(params.editionId);
+    const normalizedTags = params.tags?.length
+      ? normalizeReportTags(params.tags, parsedEdition.edition)
+      : undefined;
+    const normalizedEvents = params.eventUpdates.map((ev) => ({
+      ...ev,
+      eventId: normalizeEventId(ev.eventId)
+    }));
     const hash = sha256Hex(normalizedMarkdown);
     const edition = config || context.serverClient || process.env["NEWSROOM_SERVER_URL"]
       ? await client.getEdition(params.editionId) : undefined;
@@ -591,7 +613,9 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
       contentSha256: hash,
       chatSummary: finalSummary,
       deliveryMode,
-      eventUpdates: params.eventUpdates,
+      tags: normalizedTags,
+      openSourcePicks: params.openSourcePicks?.length ? params.openSourcePicks : undefined,
+      eventUpdates: normalizedEvents,
       completeMarker: params.completeMarker
     });
     const batch = await handoff.read<EditionId[]>("backfill");
@@ -623,6 +647,8 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         preference_revision: z.string().default("topics-1/preferences-1"),
         markdown: z.string().min(1),
         chat_summary: z.string().trim().min(1).optional(),
+        tags: z.array(z.string().trim().min(1)).optional(),
+        open_source_picks: z.array(openSourcePickSchema).default([]),
         complete_marker: z.literal(true),
         event_updates: z.array(eventUpdateSchema).default([])
       }
@@ -635,6 +661,8 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
           preferenceRevision: args.preference_revision,
           markdown: args.markdown,
           chatSummary: args.chat_summary,
+          tags: args.tags,
+          openSourcePicks: args.open_source_picks,
           eventUpdates: args.event_updates,
           completeMarker: args.complete_marker
         });
@@ -703,7 +731,8 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         order: z.number().int().min(1).max(999),
         title: z.string().trim().min(1).optional(),
         markdown: z.string().trim().min(1),
-        event_updates: z.array(eventUpdateSchema).default([])
+        event_updates: z.array(eventUpdateSchema).default([]),
+        open_source_picks: z.array(openSourcePickSchema).default([])
       }
     },
     async (args) => {
@@ -715,7 +744,8 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
           order: args.order,
           title: args.title,
           markdown: args.markdown,
-          eventUpdates: args.event_updates
+          eventUpdates: args.event_updates,
+          openSourcePicks: args.open_source_picks
         });
         return okJson({
           status: "section_saved",
@@ -740,6 +770,8 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         revision: z.number().int().min(1).default(1),
         preference_revision: z.string().default("topics-1/preferences-1"),
         chat_summary: z.string().trim().min(1),
+        tags: z.array(z.string().trim().min(1)).optional(),
+        open_source_picks: z.array(openSourcePickSchema).default([]),
         complete_marker: z.literal(true),
         event_updates: z.array(eventUpdateSchema).default([])
       }
@@ -747,13 +779,21 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     async (args) => {
       try {
         const editionId = args.edition_id as EditionId;
-        const assembled = await staging.assembleInProgressDraft(editionId, args.revision, args.event_updates);
+        const assembled = await staging.assembleInProgressDraft(
+          editionId,
+          args.revision,
+          args.event_updates,
+          args.open_source_picks
+        );
+        const fullMarkdown = prependEditionNavBar(assembled.markdown, editionId);
         const res = await stageCompleteDraft({
           editionId,
           revision: args.revision,
           preferenceRevision: args.preference_revision,
-          markdown: assembled.markdown,
+          markdown: fullMarkdown,
           chatSummary: args.chat_summary,
+          tags: args.tags,
+          openSourcePicks: assembled.openSourcePicks,
           eventUpdates: assembled.eventUpdates,
           completeMarker: args.complete_marker
         });

@@ -132,6 +132,69 @@ export function chatCopy(markdown: string, reference: string): string {
 }
 
 /**
+ * 统一事件标识规范：去除误带前缀 `^` 并强制以 `ev-` 开头，避免同一事件跨期分裂成多份追踪笔记。
+ */
+export function normalizeEventId(raw: string): string {
+  const cleaned = raw.trim().replace(/^\^+/, "").toLowerCase();
+  if (!cleaned) return "ev-untitled";
+  return cleaned.startsWith("ev-") ? cleaned : `ev-${cleaned}`;
+}
+
+/**
+ * 规范化报告实体标签，去掉前导 `#` 并去重，始终保留期次基础标签。
+ */
+export function normalizeReportTags(tags: string[] | undefined, edition: "morning" | "evening"): string[] {
+  const baseTag = edition === "morning" ? "资料/日报" : "资料/晚报";
+  const result = [baseTag];
+  const seen = new Set<string>([baseTag]);
+  for (const raw of tags ?? []) {
+    const cleaned = raw.trim().replace(/^#+/, "").trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    result.push(cleaned);
+  }
+  return result;
+}
+
+function shiftDateYmd(dateYmd: string, deltaDays: number): string {
+  const [y, m, d] = dateYmd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d! + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
+ * 生成每期 Obsidian 完整报告顶部的轻量翻刊导航栏。
+ */
+export function buildEditionNavBar(editionId: EditionId): string {
+  const parsed = parseEditionId(editionId);
+  const prevLink =
+    parsed.edition === "morning"
+      ? `[[${shiftDateYmd(parsed.date, -1)} 晚报|← 上一期晚报]]`
+      : `[[${parsed.date} 日报|← 当日早报]]`;
+  const nextLink =
+    parsed.edition === "morning"
+      ? `[[${parsed.date} 晚报|当日晚报 →]]`
+      : `[[${shiftDateYmd(parsed.date, 1)} 日报|下一期早报 →]]`;
+  const rankingLink =
+    parsed.edition === "morning"
+      ? `[[${parsed.date} 早间榜单|早间榜单]]`
+      : `[[${parsed.date} 晚间榜单|晚间榜单]]`;
+  return `> ${prevLink} · ${nextLink} · ${rankingLink} · [[开源项目发现清单|开源清单]] · [[资讯中心|资讯中心]]`;
+}
+
+export function prependEditionNavBar(markdown: string, editionId: EditionId): string {
+  const trimmed = markdown.trim();
+  const head = trimmed.split("\n").slice(0, 3).join("\n");
+  if (head.includes("[[资讯中心")) {
+    return trimmed;
+  }
+  return `${buildEditionNavBar(editionId)}\n\n${trimmed}`;
+}
+
+/**
  * 规整模型误写的嵌套双链语法 `[显示文本]([[路径|别名]])` -> `[[路径|显示文本]]`，
  * 避免在 Obsidian 中出现坏链渲染。
  */

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { EditionId, EventLifecycleState } from "@orca-newsroom/contracts";
 import {
+  normalizeEventId,
   normalizeNfc,
   parseEditionId,
   parseMarkdownNote,
@@ -81,17 +82,56 @@ export class EventTimelineManager {
   constructor(private readonly vaultRoot: string) {}
 
   private async findExistingEventPath(eventId: string): Promise<string | null> {
+    const targetId = normalizeEventId(eventId);
     const eventsRoot = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
     const relFiles = await listMarkdownRecursive(eventsRoot);
     for (const rel of relFiles) {
       const full = resolveSafeVaultPath(eventsRoot, rel);
       const raw = await fs.readFile(full, "utf8");
       const parsed = parseMarkdownNote(raw);
-      if (parsed.frontmatter["event_id"] === eventId) {
+      const stored = parsed.frontmatter["event_id"];
+      if (typeof stored === "string" && normalizeEventId(stored) === targetId) {
         return `04-事件追踪/${rel}`;
       }
     }
     return null;
+  }
+
+  /**
+   * 自动把超过 staleDays 天无更新的活跃事件流转为 `已归档`，避免事件总览无限膨胀。
+   */
+  async archiveStaleEvents(now = new Date(), staleDays = 14): Promise<number> {
+    const eventsRoot = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
+    const relFiles = await listMarkdownRecursive(eventsRoot);
+    const cutoffMs = now.getTime() - staleDays * 24 * 60 * 60 * 1000;
+    let archivedCount = 0;
+
+    for (const rel of relFiles) {
+      const full = resolveSafeVaultPath(eventsRoot, rel);
+      const raw = await fs.readFile(full, "utf8");
+      const parsed = parseMarkdownNote(raw);
+      if (parsed.frontmatter["kind"] !== "event") continue;
+      const state = String(parsed.frontmatter["state"] ?? "");
+      if (state !== "待核实" && state !== "已确认" && state !== "跟进中") continue;
+      const lastUpdate = String(parsed.frontmatter["last_update"] ?? parsed.frontmatter["first_seen"] ?? "");
+      const parsedMs = Date.parse(`${lastUpdate}T00:00:00Z`);
+      if (!Number.isFinite(parsedMs) || parsedMs > cutoffMs) continue;
+
+      const updatedFm: Record<string, unknown> = {
+        ...parsed.frontmatter,
+        event_id: typeof parsed.frontmatter["event_id"] === "string"
+          ? normalizeEventId(parsed.frontmatter["event_id"])
+          : parsed.frontmatter["event_id"],
+        state: "已归档"
+      };
+      await atomicWrite(full, stringifyMarkdownNote(updatedFm, parsed.body.replace(/^\r?\n/, "")));
+      archivedCount += 1;
+    }
+
+    if (archivedCount > 0) {
+      await this.rebuildEventOverview();
+    }
+    return archivedCount;
   }
 
   /**
@@ -103,7 +143,8 @@ export class EventTimelineManager {
   async upsertEventProgress(
     input: EventProgressInput
   ): Promise<{ relativePath: string; created: boolean; appended: boolean }> {
-    const existingRel = await this.findExistingEventPath(input.eventId);
+    const normalizedId = normalizeEventId(input.eventId);
+    const existingRel = await this.findExistingEventPath(normalizedId);
     const nowIso = input.occurredAt ?? new Date().toISOString();
     const dateYmd = nowIso.slice(0, 10);
     const timeHm = nowIso.slice(11, 16) || "00:00";
@@ -117,7 +158,7 @@ export class EventTimelineManager {
     if (input.editionId) {
       const parsedEd = parseEditionId(input.editionId);
       const label = parsedEd.edition === "morning" ? "日报" : "晚报";
-      reportLink = `[[${parsedEd.date} ${label}#^${input.eventId}|当期报道]]`;
+      reportLink = `[[${parsedEd.date} ${label}#^${normalizedId}|当期报道]]`;
     }
     const metaLinks = [evidenceLinks, reportLink].filter(Boolean).join(" · ");
     const nodeBlock = [
@@ -153,7 +194,7 @@ export class EventTimelineManager {
       const updatedFm: Record<string, unknown> = {
         ...parsed.frontmatter,
         kind: "event",
-        event_id: input.eventId,
+        event_id: normalizedId,
         last_update: dateYmd,
         state: input.state,
         primary_topic: parsed.frontmatter["primary_topic"] ?? input.primaryTopic
@@ -186,7 +227,7 @@ export class EventTimelineManager {
 
       const fm: Record<string, unknown> = {
         kind: "event",
-        event_id: input.eventId,
+        event_id: normalizedId,
         first_seen: dateYmd,
         last_update: dateYmd,
         state: input.state,

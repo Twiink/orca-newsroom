@@ -123,6 +123,91 @@ describe("EventTimelineManager", () => {
     expect(overview).toContain("NovaKit 4.0 运行环境调整");
     expect(overview).toContain("已落地");
   });
+
+  it("normalizes ev- prefix across editions, archives stale events after 14 days, and builds open-source index & 7-day home dashboard", async () => {
+    const vaultRoot = await makeTempDir("newsroom-upgrades-");
+    const archiver = new VaultArchiver(vaultRoot);
+    await archiver.initializeVault(path.resolve(process.cwd(), "presets/zh-dev"));
+
+    const mgr = new EventTimelineManager(vaultRoot);
+    // 1. Missing ev- prefix matches the same existing event instead of splitting into 2 files
+    const created = await mgr.upsertEventProgress({
+      eventId: "ev-nemesiis-demo",
+      title: "NemesIIS 在野利用",
+      primaryTopic: "网络安全",
+      state: "跟进中",
+      summary: "首批在野利用曝光。",
+      evidenceUrls: ["https://example.org/a"],
+      editionId: "2026-12-01-PM",
+      occurredAt: "2026-12-01T21:00:00+08:00"
+    });
+    const updated = await mgr.upsertEventProgress({
+      eventId: "nemesiis-demo",
+      title: "NemesIIS 攻击升级",
+      primaryTopic: "开发",
+      state: "跟进中",
+      summary: "勒索软件加入利用。",
+      evidenceUrls: ["https://example.org/b"],
+      editionId: "2026-12-02-AM",
+      occurredAt: "2026-12-02T09:00:00+08:00"
+    });
+    expect(updated.created).toBe(false);
+    expect(updated.relativePath).toBe(created.relativePath);
+
+    // 2. Auto-archive stale events after 14 days without updates
+    const archivedCount = await mgr.archiveStaleEvents(new Date("2026-12-20T00:00:00Z"), 14);
+    expect(archivedCount).toBe(1);
+    const archivedEvent = parseMarkdownNote(await fs.readFile(path.join(vaultRoot, created.relativePath), "utf8"));
+    expect(archivedEvent.frontmatter["state"]).toBe("已归档");
+
+    // 3. Open-source discovery index deduplicates by repoUrl and preserves user notes
+    const firstAdd = await archiver.appendOpenSourcePicks("2026-12-15-AM", [
+      {
+        name: "t8y2/motty",
+        repoUrl: "https://github.com/t8y2/motty/",
+        language: "Go",
+        stars: "4.2k",
+        summary: "原生终端与远程桌面工作台",
+        category: "效率工具"
+      }
+    ]);
+    expect(firstAdd.addedCount).toBe(1);
+    const listPath = path.join(vaultRoot, "06-知识收藏/开源项目发现清单.md");
+    const listRaw = await fs.readFile(listPath, "utf8");
+    await fs.writeFile(listPath, listRaw.replace("（留给你标记已试用、待评估或已落地的开源项目）", "周末先试 motty"), "utf8");
+
+    const dupAdd = await archiver.appendOpenSourcePicks("2026-12-15-PM", [
+      {
+        name: "t8y2/motty",
+        repoUrl: "https://github.com/t8y2/motty",
+        language: "Go",
+        stars: "4.3k",
+        summary: "重复仓库不应重复追加"
+      },
+      {
+        name: "AlexsJones/llmfit",
+        repoUrl: "https://github.com/AlexsJones/llmfit",
+        language: "Rust",
+        stars: "40.8k",
+        summary: "一条命令测本机可跑大模型"
+      }
+    ]);
+    expect(dupAdd.addedCount).toBe(1);
+    const updatedList = await fs.readFile(listPath, "utf8");
+    expect(updatedList).toContain("AlexsJones/llmfit");
+    expect(updatedList).toContain("周末先试 motty");
+    expect(updatedList.match(/github\.com\/t8y2\/motty/g)).toHaveLength(1);
+
+    // 4. Upgraded 7-day home index includes historical dates and open-source list link
+    await fs.mkdir(path.join(vaultRoot, "01-每日资讯/2026/12"), { recursive: true });
+    await fs.writeFile(path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-14 晚报.md"), "# 晚报\n");
+    await fs.writeFile(path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 日报.md"), "# 日报\n");
+    await archiver.updateHomeIndex("2026-12-15");
+    const homeRaw = await fs.readFile(path.join(vaultRoot, "00-首页/资讯中心.md"), "utf8");
+    expect(homeRaw).toContain("## 最近 7 天归档");
+    expect(homeRaw).toContain("2026-12-14");
+    expect(homeRaw).toContain("[[开源项目发现清单]]");
+  });
 });
 
 describe("ProposalExecutor & Red-Team Prompt-Injection Defense", () => {

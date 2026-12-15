@@ -157,6 +157,15 @@ export interface EditionEventUpdate {
   evidenceUrls: string[];
 }
 
+export interface OpenSourcePick {
+  name: string;
+  repoUrl: string;
+  language?: string;
+  stars?: string;
+  summary: string;
+  category?: string;
+}
+
 export interface EditionDraftSection {
   sectionKey: string;
   order: number;
@@ -164,6 +173,7 @@ export interface EditionDraftSection {
   markdown: string;
   updatedAt: string;
   eventUpdates: EditionEventUpdate[];
+  openSourcePicks?: OpenSourcePick[];
 }
 
 export interface EditionDraftPayload {
@@ -175,6 +185,8 @@ export interface EditionDraftPayload {
   contentSha256: string;
   chatSummary?: string;
   deliveryMode?: "full" | "summary";
+  tags?: string[];
+  openSourcePicks?: OpenSourcePick[];
   eventUpdates: EditionEventUpdate[];
   completeMarker: true;
 }

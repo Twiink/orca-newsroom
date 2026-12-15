@@ -5,12 +5,15 @@ import type {
   BriefDocument,
   EditionDraftPayload,
   EditionId,
+  OpenSourcePick,
   RankingBoardSnapshot,
   SourceDescriptor
 } from "@orca-newsroom/contracts";
 import {
   compareRankingSnapshots,
   isRankedBoard,
+  normalizeNfc,
+  normalizeReportTags,
   parseEditionId,
   parseMarkdownNote,
   resolveSafeVaultPath,
@@ -56,6 +59,25 @@ async function fileExists(targetPath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function listVaultMarkdownFiles(rootDir: string, current = rootDir): Promise<string[]> {
+  let entries;
+  try {
+    entries = await fs.readdir(current, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of entries) {
+    const full = path.join(current, e.name);
+    if (e.isDirectory()) {
+      out.push(...(await listVaultMarkdownFiles(rootDir, full)));
+    } else if (e.isFile() && e.name.endsWith(".md")) {
+      out.push(normalizeNfc(path.relative(rootDir, full).split(path.sep).join("/")));
+    }
+  }
+  return out;
 }
 
 export function reportPath(editionId: EditionId): string {
@@ -450,7 +472,15 @@ export class VaultArchiver {
         revision: draft.revision,
         content_sha256: computedHash,
         draft_length: draft.markdown.length,
-        tags: existing?.meta["tags"] ?? [parsed.edition === "morning" ? "资料/日报" : "资料/晚报"]
+        tags: draft.tags?.length
+          ? normalizeReportTags(
+              [
+                ...(Array.isArray(existing?.meta["tags"]) ? existing.meta["tags"].map(String) : []),
+                ...draft.tags
+              ],
+              parsed.edition
+            )
+          : (existing?.meta["tags"] ?? [parsed.edition === "morning" ? "资料/日报" : "资料/晚报"])
       },
       ""
     ).trimEnd();
@@ -463,25 +493,225 @@ export class VaultArchiver {
     return { relativePath, contentSha256: computedHash, changed: true };
   }
 
-  async updateHomeIndex(dateYmd: string): Promise<void> {
-    const homePath = resolveSafeVaultPath(this.vaultRoot, "00-首页/资讯中心.md");
+  /**
+   * 自动沉淀每期精选开源项目到 `06-知识收藏/开源项目发现清单.md`，按仓库 URL 去重，最新置顶，保留 `## 我的备注`。
+   */
+  async appendOpenSourcePicks(
+    editionId: EditionId,
+    picks: OpenSourcePick[]
+  ): Promise<{ relativePath: string; addedCount: number }> {
+    const relativePath = "06-知识收藏/开源项目发现清单.md";
+    if (picks.length === 0) {
+      return { relativePath, addedCount: 0 };
+    }
+    const parsedEd = parseEditionId(editionId);
+    const periodLabel = parsedEd.edition === "morning" ? "日报" : "晚报";
+    const sourceLink = `[[${parsedEd.date} ${periodLabel}]]`;
+    const fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);
+
+    let existingRows: string[] = [];
+    let userNotes = "（留给你标记已试用、待评估或已落地的开源项目）";
+    const seenUrls = new Set<string>();
+
+    try {
+      const raw = await fs.readFile(fullPath, "utf8");
+      const note = parseMarkdownNote(raw);
+      const notesMatch = note.body.match(/##\s+我的备注\s*\r?\n([\s\S]*)$/);
+      if (notesMatch?.[1]?.trim()) {
+        userNotes = notesMatch[1].trim();
+      }
+      const tableLines = note.body
+        .split(/\r?\n/)
+        .filter((line) => line.trim().startsWith("|") && !line.includes("| --- |") && !line.includes("| 日期 |"));
+      for (const row of tableLines) {
+        const urlMatch = row.match(/\]\((https?:\/\/[^)]+)\)/);
+        if (urlMatch?.[1]) {
+          seenUrls.add(urlMatch[1].trim().replace(/\/+$/, "").toLowerCase());
+        }
+        existingRows.push(row);
+      }
+    } catch {
+      // First creation
+    }
+
+    const esc = (s: string) => s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+    const newRows: string[] = [];
+    for (const pick of picks) {
+      const normalizedUrl = pick.repoUrl.trim().replace(/\/+$/, "");
+      const key = normalizedUrl.toLowerCase();
+      if (!key || seenUrls.has(key)) continue;
+      seenUrls.add(key);
+      const meta = [pick.language, pick.stars].filter(Boolean).join(" · ") || "—";
+      const categoryPrefix = pick.category ? `[${esc(pick.category)}] ` : "";
+      newRows.push(
+        `| ${parsedEd.date} | [${esc(pick.name)}](${normalizedUrl}) | ${esc(meta)} | ${categoryPrefix}${esc(pick.summary)} | ${sourceLink} |`
+      );
+    }
+
+    if (newRows.length === 0 && (await fileExists(fullPath))) {
+      return { relativePath, addedCount: 0 };
+    }
+
     const body = [
-      "# 全球资讯中心",
+      "# 开源项目发现清单",
       "",
-      `## ${dateYmd}`,
+      "按期次自动汇总每期精选开源项目（按仓库地址自动去重，最新置顶）。",
       "",
-      `[[${dateYmd} 日报|09:00 日报]] · [[${dateYmd} 晚报|21:00 晚报]]`,
-      `[[${dateYmd} 早间榜单|早间榜单]] · [[${dateYmd} 晚间榜单|晚间榜单]]`,
+      "| 日期 | 项目 | 语言 / Stars | 定位与亮点 | 来源 |",
+      "| --- | --- | --- | --- | --- |",
+      ...newRows,
+      ...existingRows,
       "",
-      "## 浏览",
+      "## 我的备注",
       "",
-      "[[关注主题]] · [[阅读偏好]] · [[事件总览]] · [[信源目录]]",
+      userNotes,
+      "",
+      "[[资讯中心|回到首页]]",
       ""
     ].join("\n");
 
     await atomicWriteFile(
+      fullPath,
+      stringifyMarkdownNote(
+        {
+          kind: "collection",
+          updated_at: new Date().toISOString(),
+          tags: ["资料/知识收藏", "主题/开源"]
+        },
+        body
+      )
+    );
+    return { relativePath, addedCount: newRows.length };
+  }
+
+  async updateHomeIndex(dateYmd: string): Promise<void> {
+    const homePath = resolveSafeVaultPath(this.vaultRoot, "00-首页/资讯中心.md");
+
+    // 1. 扫描最近 7 天早晚报与榜单归档
+    const reportDir = resolveSafeVaultPath(this.vaultRoot, "01-每日资讯");
+    const rankingDir = resolveSafeVaultPath(this.vaultRoot, "03-热门榜单");
+    const [reportFiles, rankingFiles] = await Promise.all([
+      listVaultMarkdownFiles(reportDir),
+      listVaultMarkdownFiles(rankingDir)
+    ]);
+
+    const dateMap = new Map<
+      string,
+      { am?: boolean; pm?: boolean; amRank?: boolean; pmRank?: boolean }
+    >();
+    const ensureDate = (d: string) => {
+      let slot = dateMap.get(d);
+      if (!slot) {
+        slot = {};
+        dateMap.set(d, slot);
+      }
+      return slot;
+    };
+    ensureDate(dateYmd);
+
+    for (const rel of reportFiles) {
+      const m = path.basename(rel).match(/^(\d{4}-\d{2}-\d{2}) (日报|晚报)\.md$/);
+      if (!m) continue;
+      const slot = ensureDate(m[1]!);
+      if (m[2] === "日报") slot.am = true;
+      if (m[2] === "晚报") slot.pm = true;
+    }
+    for (const rel of rankingFiles) {
+      const m = path.basename(rel).match(/^(\d{4}-\d{2}-\d{2}) (早间榜单|晚间榜单)\.md$/);
+      if (!m) continue;
+      const slot = ensureDate(m[1]!);
+      if (m[2] === "早间榜单") slot.amRank = true;
+      if (m[2] === "晚间榜单") slot.pmRank = true;
+    }
+
+    const recentDates = [...dateMap.keys()].sort().reverse().slice(0, 7);
+    const recentRows = recentDates.map((d) => {
+      const s = dateMap.get(d)!;
+      const amCell = s.am || d === dateYmd ? `[[${d} 日报|早报]]` : "—";
+      const pmCell = s.pm || d === dateYmd ? `[[${d} 晚报|晚报]]` : "—";
+      const amRankCell = s.amRank ? `[[${d} 早间榜单|早榜]]` : "—";
+      const pmRankCell = s.pmRank ? `[[${d} 晚间榜单|晚榜]]` : "—";
+      return `| ${d} | ${amCell} | ${pmCell} | ${amRankCell} · ${pmRankCell} |`;
+    });
+
+    // 2. 扫描当日活跃事件 Top 5
+    const eventsDir = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
+    const eventFiles = await listVaultMarkdownFiles(eventsDir);
+    const activeEvents: Array<{ lastUpdate: string; line: string }> = [];
+    for (const rel of eventFiles) {
+      try {
+        const raw = await fs.readFile(resolveSafeVaultPath(eventsDir, rel), "utf8");
+        const parsed = parseMarkdownNote(raw);
+        if (parsed.frontmatter["kind"] !== "event") continue;
+        const state = String(parsed.frontmatter["state"] ?? "");
+        if (state !== "跟进中" && state !== "已确认" && state !== "待核实") continue;
+        const lastUpdate = String(parsed.frontmatter["last_update"] ?? parsed.frontmatter["first_seen"] ?? "");
+        const noteName = path.basename(rel, ".md");
+        activeEvents.push({
+          lastUpdate,
+          line: `- [[${noteName}]] · ${state}${lastUpdate ? `（${lastUpdate}）` : ""}`
+        });
+      } catch {
+        // Ignore unreadable event files
+      }
+    }
+    const topEvents = activeEvents
+      .sort((a, b) => b.lastUpdate.localeCompare(a.lastUpdate) || b.line.localeCompare(a.line))
+      .slice(0, 5)
+      .map((e) => e.line);
+
+    // 3. 扫描当日原始简报快捷入口
+    const [year = "2026", month = "01"] = dateYmd.split("-");
+    const briefMonthDir = resolveSafeVaultPath(this.vaultRoot, `02-原始简报/${year}/${month}`);
+    const briefFiles = (await listVaultMarkdownFiles(briefMonthDir))
+      .filter((f) => path.basename(f).startsWith(`${dateYmd} `))
+      .sort()
+      .reverse();
+    const seenBriefLabels = new Set<string>();
+    const briefLinks: string[] = [];
+    for (const rel of briefFiles) {
+      const base = path.basename(rel, ".md");
+      const m = base.match(/^\d{4}-\d{2}-\d{2} \d{4} (.+)$/);
+      const label = m?.[1]?.replace(/^iDaily\s+/, "") ?? base;
+      if (seenBriefLabels.has(label)) continue;
+      seenBriefLabels.add(label);
+      briefLinks.push(`[[02-原始简报/${year}/${month}/${base}|${label}]]`);
+    }
+
+    const lines = [
+      "# 全球资讯中心",
+      "",
+      `## 今日直达（${dateYmd}）`,
+      "",
+      `[[${dateYmd} 日报|09:00 日报]] · [[${dateYmd} 晚报|21:00 晚报]]`,
+      `[[${dateYmd} 早间榜单|早间榜单]] · [[${dateYmd} 晚间榜单|晚间榜单]]`,
+      "",
+      "## 最近 7 天归档",
+      "",
+      "| 日期 | 早报 | 晚报 | 榜单快照 |",
+      "| --- | --- | --- | --- |",
+      ...recentRows,
+      ""
+    ];
+
+    if (topEvents.length > 0) {
+      lines.push("## 活跃事件（最近更新）", "", ...topEvents, "", "[[事件总览|查看全部事件 →]]", "");
+    }
+
+    if (briefLinks.length > 0) {
+      lines.push(`## 今日原始简报（${dateYmd}）`, "", briefLinks.join(" · "), "");
+    }
+
+    lines.push(
+      "## 浏览",
+      "",
+      "[[关注主题]] · [[阅读偏好]] · [[事件总览]] · [[开源项目发现清单]] · [[信源目录]]",
+      ""
+    );
+
+    await atomicWriteFile(
       homePath,
-      stringifyMarkdownNote({ kind: "index", updated_at: new Date().toISOString() }, body)
+      stringifyMarkdownNote({ kind: "index", updated_at: new Date().toISOString() }, lines.join("\n"))
     );
   }
 

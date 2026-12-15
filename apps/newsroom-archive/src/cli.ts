@@ -2,7 +2,7 @@
 import path from "node:path";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId } from "@orca-newsroom/contracts";
-import { StagingQueue } from "@orca-newsroom/core";
+import { StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
 import { listBackfill, processPending, withArchiveLock } from "./process.js";
 import { configuredChannel } from "./channels.js";
 import { buildOrcaBootstrapPlan, runOrcaBootstrap, shellQuote } from "./bootstrap.js";
@@ -137,10 +137,21 @@ async function main(argv: string[]): Promise<number> {
 
   if (cmd === "verify-proposals") {
     const config = await loadNewsroomConfig(configPath);
-    const staging = new StagingQueue(config.client.dataDir);
-    const executor = new ProposalExecutor(config.vault.path, staging);
-    const channel = configuredChannel(config);
-    const results = await executor.verifyAndExecutePending(channel);
+    const results = await withArchiveLock(config.client.dataDir, async () => {
+      const staging = new StagingQueue(config.client.dataDir);
+      const executor = new ProposalExecutor(config.vault.path, staging);
+      const channel = configuredChannel(config);
+      const list = await executor.verifyAndExecutePending(channel);
+      if (list.some((r) => r.executed)) {
+        const fts = new VaultFtsIndex(path.join(config.client.dataDir, "fts-cache.sqlite"));
+        try {
+          await fts.rebuildFromVault(config.vault.path);
+        } finally {
+          fts.close();
+        }
+      }
+      return list;
+    });
     process.stdout.write(JSON.stringify({ count: results.length, results }, null, 2) + "\n");
     return 0;
   }

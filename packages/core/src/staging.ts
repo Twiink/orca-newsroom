@@ -7,10 +7,11 @@ import type {
   EditionDraftSection,
   EditionEventUpdate,
   EditionId,
+  OpenSourcePick,
   ProposedActionKind
 } from "@orca-newsroom/contracts";
 import { parseEditionId, sha256Hex } from "./edition.js";
-import { normalizeNestedWikilinks } from "./handoff.js";
+import { normalizeEventId, normalizeNestedWikilinks } from "./handoff.js";
 
 export interface StagedDraftRecord {
   stagedId: string;
@@ -50,19 +51,40 @@ function mergeEventUpdates(lists: EditionEventUpdate[][]): EditionEventUpdate[] 
   const byId = new Map<string, EditionEventUpdate>();
   for (const list of lists) {
     for (const ev of list) {
-      const prev = byId.get(ev.eventId);
+      const normalizedId = normalizeEventId(ev.eventId);
+      const prev = byId.get(normalizedId);
       if (!prev) {
-        byId.set(ev.eventId, { ...ev, evidenceUrls: [...new Set(ev.evidenceUrls)] });
+        byId.set(normalizedId, { ...ev, eventId: normalizedId, evidenceUrls: [...new Set(ev.evidenceUrls)] });
       } else {
-        byId.set(ev.eventId, {
+        byId.set(normalizedId, {
           ...prev,
           ...ev,
+          eventId: normalizedId,
           evidenceUrls: [...new Set([...prev.evidenceUrls, ...ev.evidenceUrls])]
         });
       }
     }
   }
   return [...byId.values()];
+}
+
+function mergeOpenSourcePicks(lists: Array<OpenSourcePick[] | undefined>): OpenSourcePick[] {
+  const byUrl = new Map<string, OpenSourcePick>();
+  for (const list of lists) {
+    for (const pick of list ?? []) {
+      const key = pick.repoUrl.trim().replace(/\/+$/, "").toLowerCase();
+      if (!key) continue;
+      byUrl.set(key, {
+        name: pick.name.trim(),
+        repoUrl: pick.repoUrl.trim().replace(/\/+$/, ""),
+        language: pick.language?.trim() || undefined,
+        stars: pick.stars?.trim() || undefined,
+        summary: pick.summary.trim(),
+        category: pick.category?.trim() || undefined
+      });
+    }
+  }
+  return [...byUrl.values()];
 }
 
 function sortSections(sections: Record<string, EditionDraftSection>): EditionDraftSection[] {
@@ -143,6 +165,7 @@ export class StagingQueue {
     title?: string;
     markdown: string;
     eventUpdates?: EditionEventUpdate[];
+    openSourcePicks?: OpenSourcePick[];
   }): Promise<InProgressDraftSummary> {
     await this.ensureDirs();
     parseEditionId(input.editionId);
@@ -176,7 +199,8 @@ export class StagingQueue {
       title: input.title?.trim() || undefined,
       markdown: trimmed,
       updatedAt: now,
-      eventUpdates: input.eventUpdates ?? []
+      eventUpdates: mergeEventUpdates([input.eventUpdates ?? []]),
+      openSourcePicks: mergeOpenSourcePicks([input.openSourcePicks])
     };
 
     const filePath = this.inProgressPath(input.editionId, input.revision);
@@ -194,10 +218,12 @@ export class StagingQueue {
   async assembleInProgressDraft(
     editionId: EditionId,
     revision: number,
-    extraEventUpdates: EditionEventUpdate[] = []
+    extraEventUpdates: EditionEventUpdate[] = [],
+    extraOpenSourcePicks: OpenSourcePick[] = []
   ): Promise<{
     markdown: string;
     eventUpdates: EditionEventUpdate[];
+    openSourcePicks: OpenSourcePick[];
     sections: EditionDraftSection[];
   }> {
     const state = await this.readInProgressRaw(editionId, revision);
@@ -210,7 +236,8 @@ export class StagingQueue {
     }
     const markdown = ordered.map((s) => s.markdown.trim()).join("\n\n");
     const eventUpdates = mergeEventUpdates([...ordered.map((s) => s.eventUpdates), extraEventUpdates]);
-    return { markdown, eventUpdates, sections: ordered };
+    const openSourcePicks = mergeOpenSourcePicks([...ordered.map((s) => s.openSourcePicks), extraOpenSourcePicks]);
+    return { markdown, eventUpdates, openSourcePicks, sections: ordered };
   }
 
   async clearInProgressDraft(editionId: EditionId, revision: number): Promise<void> {
@@ -240,6 +267,8 @@ export class StagingQueue {
 
     const normalizedDraft: EditionDraftPayload = {
       ...draft,
+      eventUpdates: mergeEventUpdates([draft.eventUpdates]),
+      openSourcePicks: draft.openSourcePicks ? mergeOpenSourcePicks([draft.openSourcePicks]) : undefined,
       contentSha256: computedHash
     };
     const stagedId = `${draft.editionId}-r${draft.revision}-${computedHash}`;

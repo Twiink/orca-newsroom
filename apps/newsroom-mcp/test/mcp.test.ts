@@ -287,7 +287,16 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
           order: 20,
           title: "开发与 AI",
           markdown:
-            "## 开发与 AI\n\n详尽分析内容。[凤凰科技](https://tech.ifeng.com/c/8pBQzYOrcu1) · [原始简报]([[02-原始简报/2026/12/2026-12-15 0802 iDaily 开发|iDaily 开发原始简报]])"
+            "## 开发与 AI\n\n详尽分析内容。[凤凰科技](https://tech.ifeng.com/c/8pBQzYOrcu1) · [原始简报]([[02-原始简报/2026/12/2026-12-15 0802 iDaily 开发|iDaily 开发原始简报]])",
+          open_source_picks: [
+            {
+              name: "t8y2/motty",
+              repoUrl: "https://github.com/t8y2/motty",
+              language: "Go",
+              stars: "4.2k",
+              summary: "单窗口整合 SSH、SFTP 与远程桌面"
+            }
+          ]
         }
       });
       expect(sec1.isError).toBeFalsy();
@@ -334,6 +343,7 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
         arguments: {
           edition_id: "2026-12-15-AM",
           revision: 1,
+          tags: ["#公司/OpenAI", "技术/Go"],
           chat_summary: "# 全球开发者早报 · 12 月 15 日\n\n### 今日必看\n\n- 核心摘要条目。[凤凰科技](https://tech.ifeng.com/c/8pBQzYOrcu1)",
           complete_marker: true
         }
@@ -347,10 +357,13 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
       expect(finalBody.chatCopy).toContain("obsidian://open?vault=");
       expect(finalBody.chatCopy).toContain("2026-12-15 日报.md");
       expect(finalBody.chatCopy).not.toContain("2026-12-15-AM r1");
-      // Verify nested wikilink was normalized in staged draft
+      // Verify nested wikilink was normalized, nav bar prepended, tags & openSourcePicks preserved
       const stagedCheck = await new StagingQueue(dataDir).getLatestStagedDraft("2026-12-15-AM");
+      expect(stagedCheck?.draft.markdown).toContain("[[2026-12-14 晚报|← 上一期晚报]]");
       expect(stagedCheck?.draft.markdown).toContain("[[02-原始简报/2026/12/2026-12-15 0802 iDaily 开发|原始简报]]");
       expect(stagedCheck?.draft.markdown).not.toContain("[原始简报]([[");
+      expect(stagedCheck?.draft.tags).toEqual(["资料/日报", "公司/OpenAI", "技术/Go"]);
+      expect(stagedCheck?.draft.openSourcePicks).toHaveLength(1);
       // Vault still untouched by MCP
       await expect(
         fs.access(path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 日报.md"))
