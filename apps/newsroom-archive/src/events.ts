@@ -78,8 +78,37 @@ function extractTimelineBody(body: string): string {
   return match?.[1] ? match[1].trim() : "";
 }
 
+function zonedDateAndTime(
+  isoTimestamp: string,
+  timeZone = "Asia/Shanghai"
+): { dateYmd: string; timeHm: string } {
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) {
+    const dateYmd = isoTimestamp.slice(0, 10) || "2026-01-01";
+    const timeHm = isoTimestamp.slice(11, 16) || "00:00";
+    return { dateYmd, timeHm };
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(new Date(ms));
+  const map = new Map(parts.map((p) => [p.type, p.value]));
+  const dateYmd = `${map.get("year")}-${map.get("month")}-${map.get("day")}`;
+  const hour = map.get("hour") === "24" ? "00" : (map.get("hour") ?? "00");
+  const minute = map.get("minute") ?? "00";
+  return { dateYmd, timeHm: `${hour}:${minute}` };
+}
+
 export class EventTimelineManager {
-  constructor(private readonly vaultRoot: string) {}
+  constructor(
+    private readonly vaultRoot: string,
+    private readonly timeZone = "Asia/Shanghai"
+  ) {}
 
   private async findExistingEventPath(eventId: string): Promise<string | null> {
     const targetId = normalizeEventId(eventId);
@@ -146,8 +175,7 @@ export class EventTimelineManager {
     const normalizedId = normalizeEventId(input.eventId);
     const existingRel = await this.findExistingEventPath(normalizedId);
     const nowIso = input.occurredAt ?? new Date().toISOString();
-    const dateYmd = nowIso.slice(0, 10);
-    const timeHm = nowIso.slice(11, 16) || "00:00";
+    const { dateYmd, timeHm } = zonedDateAndTime(nowIso, this.timeZone);
 
     const nodeFingerprint = sha256Hex(
       `${input.summary.trim()}|${[...input.evidenceUrls].sort().join(",")}`
@@ -161,14 +189,15 @@ export class EventTimelineManager {
       reportLink = `[[${parsedEd.date} ${label}#^${normalizedId}|当期报道]]`;
     }
     const metaLinks = [evidenceLinks, reportLink].filter(Boolean).join(" · ");
-    const nodeBlock = [
+    const nodeLines = [
       `### ${dateYmd} ${timeHm} · ${input.state}`,
       "",
-      `${input.summary.trim()} <!-- node:${nodeFingerprint} -->`,
-      metaLinks
-    ]
-      .filter(Boolean)
-      .join("\n");
+      `${input.summary.trim()} <!-- node:${nodeFingerprint} -->`
+    ];
+    if (metaLinks) {
+      nodeLines.push(metaLinks);
+    }
+    const nodeBlock = nodeLines.join("\n");
 
     let relativePath: string;
     let created = false;
@@ -263,39 +292,65 @@ export class EventTimelineManager {
     const eventsRoot = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
     const relFiles = await listMarkdownRecursive(eventsRoot);
 
-    const activeLines: string[] = [];
-    const otherLines: string[] = [];
+    interface OverviewEntry {
+      lastUpdate: string;
+      noteName: string;
+      line: string;
+    }
 
-    for (const rel of relFiles.sort().reverse()) {
+    const ongoingEntries: OverviewEntry[] = [];
+    const confirmedEntries: OverviewEntry[] = [];
+    const closedEntries: OverviewEntry[] = [];
+
+    for (const rel of relFiles) {
       const full = resolveSafeVaultPath(eventsRoot, rel);
       const raw = await fs.readFile(full, "utf8");
       const parsed = parseMarkdownNote(raw);
       if (parsed.frontmatter["kind"] !== "event") continue;
 
       const state = String(parsed.frontmatter["state"] ?? "跟进中");
-      const lastUpdate = String(parsed.frontmatter["last_update"] ?? "");
+      const lastUpdate = String(parsed.frontmatter["last_update"] ?? parsed.frontmatter["first_seen"] ?? "");
       const noteName = path.basename(rel, ".md");
       const conclusionMatch = parsed.body.match(/##\s+当前结论\s*\r?\n+([^\n]+)/);
       const summary = conclusionMatch?.[1]?.trim() ?? "";
 
-      const line = `- [[${noteName}]] · ${state}${lastUpdate ? `（${lastUpdate}）` : ""}${summary ? `：${summary}` : ""}`;
-      if (state === "跟进中" || state === "已确认") {
-        activeLines.push(line);
+      const entry: OverviewEntry = {
+        lastUpdate,
+        noteName,
+        line: `- [[${noteName}]] · ${state}${lastUpdate ? `（${lastUpdate}）` : ""}${summary ? `：${summary}` : ""}`
+      };
+      if (state === "跟进中" || state === "待核实") {
+        ongoingEntries.push(entry);
+      } else if (state === "已确认") {
+        confirmedEntries.push(entry);
       } else {
-        otherLines.push(line);
+        closedEntries.push(entry);
       }
     }
+
+    const sortEntries = (entries: OverviewEntry[]) =>
+      entries
+        .sort((a, b) => b.lastUpdate.localeCompare(a.lastUpdate) || b.noteName.localeCompare(a.noteName))
+        .map((e) => e.line);
+
+    const ongoingLines = sortEntries(ongoingEntries);
+    const confirmedLines = sortEntries(confirmedEntries);
+    const closedLines = sortEntries(closedEntries);
 
     const overviewBody = [
       "# 事件总览",
       "",
-      "## 跟进中",
+      "## 持续跟进中",
       "",
-      ...(activeLines.length > 0 ? activeLines : ["当前暂无跟进中的事件。"]),
+      ...(ongoingLines.length > 0 ? ongoingLines : ["当前暂无持续跟进的事件。"]),
       "",
-      "## 待核实、已更正和已结束",
+      "## 近期已确认",
       "",
-      ...(otherLines.length > 0 ? otherLines : ["暂无记录。"]),
+      ...(confirmedLines.length > 0 ? confirmedLines : ["暂无记录。"]),
+      "",
+      "## 已落地、已更正与已归档",
+      "",
+      ...(closedLines.length > 0 ? closedLines : ["暂无记录。"]),
       "",
       "[[资讯中心|回到首页]]",
       ""

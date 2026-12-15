@@ -109,12 +109,46 @@ export interface SyncWorkspaceSummary {
   s3Uploaded: number;
 }
 
-export async function verifyPrimary(config: NewsroomConfig, client: NewsroomServerClient): Promise<void> {
-  const { lease } = await client.getPrimaryLease();
-  if (!lease) return;
-  if (lease.clientId !== config.client.clientId || !(await client.heartbeatLease(config.client.clientId)).ok) {
-    throw new Error("当前设备未持有主力机租约，已停止同步和投递");
+function isTransientPrimaryError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message;
+  if (msg.includes("当前设备未持有主力机租约")) return false;
+  if (/failed with HTTP (400|401|403|404)\b/i.test(msg)) return false;
+  return (
+    /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_|socket|network|timeout/i.test(msg) ||
+    /failed with HTTP (408|429|5\d{2})\b/i.test(msg)
+  );
+}
+
+export async function verifyPrimary(
+  config: NewsroomConfig,
+  client: NewsroomServerClient,
+  options: { retries?: number; retryDelayMs?: number } = {}
+): Promise<void> {
+  const retries = options.retries ?? 2;
+  const retryDelayMs = options.retryDelayMs ?? 1500;
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const { lease } = await client.getPrimaryLease();
+      if (!lease) return;
+      if (lease.clientId !== config.client.clientId || !(await client.heartbeatLease(config.client.clientId)).ok) {
+        throw new Error("当前设备未持有主力机租约，已停止同步和投递");
+      }
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt < retries && isTransientPrimaryError(error)) {
+        const delay = retryDelayMs * (attempt + 1);
+        if (delay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        continue;
+      }
+      throw error;
+    }
   }
+  throw lastError;
 }
 
 export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<SyncWorkspaceSummary> {
@@ -122,7 +156,7 @@ export async function syncWorkspace(options: SyncWorkspaceOptions): Promise<Sync
   await fs.mkdir(config.client.dataDir, { recursive: true, mode: 0o700 });
 
   const archiver = new VaultArchiver(config.vault.path);
-  const events = new EventTimelineManager(config.vault.path);
+  const events = new EventTimelineManager(config.vault.path, config.general.timezone);
   const staging = new StagingQueue(config.client.dataDir);
   const syncToken = process.env[config.server.syncTokenEnv];
   const client =

@@ -3,14 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { OrcaChatChannel } from "@orca-newsroom/adapter-channels";
-import type { ServerEditionRecord } from "@orca-newsroom/client-sdk";
-import type { DeliveryChannel } from "@orca-newsroom/contracts";
+import type { DeliveryChannel, NewsroomConfig } from "@orca-newsroom/contracts";
+import { NewsroomServerClient, type ServerEditionRecord } from "@orca-newsroom/client-sdk";
 import { parseMarkdownNote, StagingQueue } from "@orca-newsroom/core";
 import {
   EventTimelineManager,
   planOfflineBackfill,
   ProposalExecutor,
-  VaultArchiver
+  VaultArchiver,
+  verifyPrimary
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -118,10 +119,60 @@ describe("EventTimelineManager", () => {
     expect(finalContent).toContain("升级生产镜像前必须先验证 CI Node 22 镜像。");
     expect(finalContent).toContain("变更已合入主分支");
     expect(finalContent).toContain("[[2026-12-13 晚报#^ev-novakit-4-runtime|当期报道]]");
+    expect(finalContent).toContain("### 2026-12-13 16:30 · 已落地\n\n变更已合入主分支");
 
     const overview = await fs.readFile(path.join(vaultRoot, "00-首页/事件总览.md"), "utf8");
+    expect(overview).toContain("## 持续跟进中");
+    expect(overview).toContain("## 近期已确认");
+    expect(overview).toContain("## 已落地、已更正与已归档");
     expect(overview).toContain("NovaKit 4.0 运行环境调整");
     expect(overview).toContain("已落地");
+  });
+
+  it("formats UTC event timestamps in Asia/Shanghai, separates ongoing vs confirmed overview sections, and prioritizes ongoing events on home index", async () => {
+    const vaultRoot = await makeTempDir("newsroom-tz-overview-");
+    const archiver = new VaultArchiver(vaultRoot);
+    await archiver.initializeVault(path.resolve(process.cwd(), "presets/zh-dev"));
+
+    const mgr = new EventTimelineManager(vaultRoot, "Asia/Shanghai");
+    const ongoing = await mgr.upsertEventProgress({
+      eventId: "ev-ongoing-quake",
+      title: "会宁地震救援",
+      primaryTopic: "全球要闻",
+      state: "跟进中",
+      summary: "安置与保暖同步推进。",
+      evidenceUrls: ["https://example.org/quake"],
+      editionId: "2026-12-15-PM",
+      occurredAt: "2026-12-15T13:25:56.254Z"
+    });
+    const ongoingContent = await fs.readFile(path.join(vaultRoot, ongoing.relativePath), "utf8");
+    expect(ongoingContent).toContain("### 2026-12-15 21:25 · 跟进中\n\n安置与保暖同步推进。");
+
+    await mgr.upsertEventProgress({
+      eventId: "ev-confirmed-release",
+      title: "某产品正式发布",
+      primaryTopic: "人工智能",
+      state: "已确认",
+      summary: "官方宣布上线。",
+      evidenceUrls: ["https://example.org/release"],
+      editionId: "2026-12-15-PM",
+      occurredAt: "2026-12-15T14:00:00.000Z"
+    });
+
+    const overview = await fs.readFile(path.join(vaultRoot, "00-首页/事件总览.md"), "utf8");
+    const ongoingPos = overview.indexOf("## 持续跟进中");
+    const confirmedPos = overview.indexOf("## 近期已确认");
+    const closedPos = overview.indexOf("## 已落地、已更正与已归档");
+    expect(ongoingPos).toBeGreaterThan(-1);
+    expect(confirmedPos).toBeGreaterThan(ongoingPos);
+    expect(closedPos).toBeGreaterThan(confirmedPos);
+    expect(overview.slice(ongoingPos, confirmedPos)).toContain("会宁地震救援");
+    expect(overview.slice(ongoingPos, confirmedPos)).not.toContain("某产品正式发布");
+    expect(overview.slice(confirmedPos, closedPos)).toContain("某产品正式发布");
+
+    await archiver.updateHomeIndex("2026-12-15");
+    const homeRaw = await fs.readFile(path.join(vaultRoot, "00-首页/资讯中心.md"), "utf8");
+    expect(homeRaw.indexOf("会宁地震救援")).toBeLessThan(homeRaw.indexOf("某产品正式发布"));
   });
 
   it("normalizes ev- prefix across editions, archives stale events after 14 days, and builds open-source index & 7-day home dashboard", async () => {
@@ -197,6 +248,7 @@ describe("EventTimelineManager", () => {
     expect(updatedList).toContain("AlexsJones/llmfit");
     expect(updatedList).toContain("周末先试 motty");
     expect(updatedList.match(/github\.com\/t8y2\/motty/g)).toHaveLength(1);
+    expect(updatedList.match(/\[\[资讯中心\|回到首页\]\]/g)).toHaveLength(1);
 
     // 4. Upgraded 7-day home index includes historical dates and open-source list link
     await fs.mkdir(path.join(vaultRoot, "01-每日资讯/2026/12"), { recursive: true });
@@ -417,5 +469,46 @@ describe("Offline Backfill Plan (Scheme B)", () => {
     expect(batch.summaryMarkdown).toContain("共 2 期");
     expect(batch.summaryMarkdown).toContain("[[2026-12-14 晚报]]");
     expect(batch.summaryMarkdown).toContain("[[2026-12-15 日报]]");
+  });
+});
+
+describe("verifyPrimary transient retry", () => {
+  const baseConfig = {
+    client: { clientId: "host-a", dataDir: "/tmp/test" }
+  } as unknown as NewsroomConfig;
+
+  it("retries transient fetch failed errors and succeeds", async () => {
+    let calls = 0;
+    const client = new NewsroomServerClient({
+      baseUrl: "http://example.invalid",
+      fetchImpl: (async (url) => {
+        calls += 1;
+        if (calls < 3) {
+          throw new TypeError("fetch failed");
+        }
+        const target = String(url);
+        if (target.endsWith("/api/v1/leases/primary")) {
+          return new Response(JSON.stringify({ lease: { clientId: "host-a" } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, activeClientId: "host-a" }), { status: 200 });
+      }) as typeof fetch
+    });
+    await verifyPrimary(baseConfig, client, { retries: 2, retryDelayMs: 0 });
+    expect(calls).toBe(4);
+  });
+
+  it("does not retry when lease is held by another host", async () => {
+    let calls = 0;
+    const client = new NewsroomServerClient({
+      baseUrl: "http://example.invalid",
+      fetchImpl: (async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ lease: { clientId: "host-b" } }), { status: 200 });
+      }) as typeof fetch
+    });
+    await expect(verifyPrimary(baseConfig, client, { retries: 2, retryDelayMs: 0 })).rejects.toThrow(
+      "当前设备未持有主力机租约"
+    );
+    expect(calls).toBe(1);
   });
 });

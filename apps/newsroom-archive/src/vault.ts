@@ -517,8 +517,13 @@ export class VaultArchiver {
       const raw = await fs.readFile(fullPath, "utf8");
       const note = parseMarkdownNote(raw);
       const notesMatch = note.body.match(/##\s+我的备注\s*\r?\n([\s\S]*)$/);
-      if (notesMatch?.[1]?.trim()) {
-        userNotes = notesMatch[1].trim();
+      if (notesMatch?.[1]) {
+        const cleanedNotes = notesMatch[1]
+          .replace(/(?:\r?\n)*\[\[资讯中心\|回到首页\]\]\s*/g, "")
+          .trim();
+        if (cleanedNotes) {
+          userNotes = cleanedNotes;
+        }
       }
       const tableLines = note.body
         .split(/\r?\n/)
@@ -634,20 +639,23 @@ export class VaultArchiver {
       return `| ${d} | ${amCell} | ${pmCell} | ${amRankCell} · ${pmRankCell} |`;
     });
 
-    // 2. 扫描当日活跃事件 Top 5
+    // 2. 扫描当日活跃事件 Top 5（优先展示「跟进中」「待核实」，其次「已确认」）
     const eventsDir = resolveSafeVaultPath(this.vaultRoot, "04-事件追踪");
     const eventFiles = await listVaultMarkdownFiles(eventsDir);
-    const activeEvents: Array<{ lastUpdate: string; line: string }> = [];
+    const statePriority: Record<string, number> = { 跟进中: 0, 待核实: 1, 已确认: 2 };
+    const activeEvents: Array<{ priority: number; lastUpdate: string; line: string }> = [];
     for (const rel of eventFiles) {
       try {
         const raw = await fs.readFile(resolveSafeVaultPath(eventsDir, rel), "utf8");
         const parsed = parseMarkdownNote(raw);
         if (parsed.frontmatter["kind"] !== "event") continue;
         const state = String(parsed.frontmatter["state"] ?? "");
-        if (state !== "跟进中" && state !== "已确认" && state !== "待核实") continue;
+        const priority = statePriority[state];
+        if (priority === undefined) continue;
         const lastUpdate = String(parsed.frontmatter["last_update"] ?? parsed.frontmatter["first_seen"] ?? "");
         const noteName = path.basename(rel, ".md");
         activeEvents.push({
+          priority,
           lastUpdate,
           line: `- [[${noteName}]] · ${state}${lastUpdate ? `（${lastUpdate}）` : ""}`
         });
@@ -656,7 +664,12 @@ export class VaultArchiver {
       }
     }
     const topEvents = activeEvents
-      .sort((a, b) => b.lastUpdate.localeCompare(a.lastUpdate) || b.line.localeCompare(a.line))
+      .sort(
+        (a, b) =>
+          a.priority - b.priority ||
+          b.lastUpdate.localeCompare(a.lastUpdate) ||
+          b.line.localeCompare(a.line)
+      )
       .slice(0, 5)
       .map((e) => e.line);
 
