@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import { afterEach, describe, expect, it } from "vitest";
-import { Handoff, stringifyMarkdownNote } from "@orca-newsroom/core";
+import { Handoff, StagingQueue, stringifyMarkdownNote } from "@orca-newsroom/core";
 import {
   ALL_MCP_TOOL_NAMES,
   CONTROLLED_HANDOFF_TOOL_NAMES,
@@ -286,7 +286,8 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
           section_key: "dev_ai",
           order: 20,
           title: "开发与 AI",
-          markdown: "## 开发与 AI\n\n详尽分析内容。"
+          markdown:
+            "## 开发与 AI\n\n详尽分析内容。[凤凰科技](https://tech.ifeng.com/c/8pBQzYOrcu1) · [原始简报]([[02-原始简报/2026/12/2026-12-15 0802 iDaily 开发|iDaily 开发原始简报]])"
         }
       });
       expect(sec1.isError).toBeFalsy();
@@ -315,12 +316,25 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
         "dev_ai"
       ]);
 
+      // Drifted URL in chat_summary should be rejected before staging
+      const badFinal = await client.callTool({
+        name: "finalize_edition_draft",
+        arguments: {
+          edition_id: "2026-12-15-AM",
+          revision: 1,
+          chat_summary: "# 全球开发者早报 · 12 月 15 日\n\n- [Apple 智能](https://tech.ifeng.com/c/8pBQYzOrcu1)",
+          complete_marker: true
+        }
+      });
+      expect(badFinal.isError).toBe(true);
+      expect((badFinal.content as Array<{ text: string }>)[0]!.text).toContain("summary_url_drift");
+
       const finalRes = await client.callTool({
         name: "finalize_edition_draft",
         arguments: {
           edition_id: "2026-12-15-AM",
           revision: 1,
-          chat_summary: "# 全球开发者早报 · 12 月 15 日\n\n## 今日必看\n\n- 核心摘要条目。",
+          chat_summary: "# 全球开发者早报 · 12 月 15 日\n\n### 今日必看\n\n- 核心摘要条目。[凤凰科技](https://tech.ifeng.com/c/8pBQzYOrcu1)",
           complete_marker: true
         }
       });
@@ -333,6 +347,10 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
       expect(finalBody.chatCopy).toContain("obsidian://open?vault=");
       expect(finalBody.chatCopy).toContain("2026-12-15 日报.md");
       expect(finalBody.chatCopy).not.toContain("2026-12-15-AM r1");
+      // Verify nested wikilink was normalized in staged draft
+      const stagedCheck = await new StagingQueue(dataDir).getLatestStagedDraft("2026-12-15-AM");
+      expect(stagedCheck?.draft.markdown).toContain("[[02-原始简报/2026/12/2026-12-15 0802 iDaily 开发|原始简报]]");
+      expect(stagedCheck?.draft.markdown).not.toContain("[原始简报]([[");
       // Vault still untouched by MCP
       await expect(
         fs.access(path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 日报.md"))

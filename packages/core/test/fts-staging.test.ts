@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildReportLinks,
+  findDriftedSummaryUrls,
   formatChatSummaryWithLinks,
+  normalizeNestedWikilinks,
   sha256Hex,
   StagingQueue,
   stringifyMarkdownNote,
@@ -192,5 +194,27 @@ describe("StagingQueue (protected handoff & idempotency)", () => {
     expect(withLinks).toContain(links.filePath!);
     // Idempotent if called again
     expect(formatChatSummaryWithLinks(withLinks, "2026-12-15-AM", "/home/xyz/NewsroomArchive")).toBe(withLinks);
+
+    // Nested Obsidian wikilink normalization
+    expect(
+      normalizeNestedWikilinks(
+        "参考 [原始简报]([[02-原始简报/2026/12/2026-12-15 0803 iDaily 人工智能|iDaily 人工智能原始简报]]) 与 [正常链接](https://example.org)。"
+      )
+    ).toBe(
+      "参考 [[02-原始简报/2026/12/2026-12-15 0803 iDaily 人工智能|原始简报]] 与 [正常链接](https://example.org)。"
+    );
+
+    // URL drift detection (adjacent character transposition like Yz vs zY)
+    const drifted = findDriftedSummaryUrls(
+      "- [Apple 智能](https://tech.ifeng.com/c/8pBQYzOrcu1) 与 [Skydive](https://openai.com/index/meet-skydive/)",
+      "正文：[凤凰科技](https://tech.ifeng.com/c/8pBQzYOrcu1) 与 [Skydive](https://openai.com/index/meet-skydive/)"
+    );
+    expect(drifted).toEqual([
+      {
+        summaryUrl: "https://tech.ifeng.com/c/8pBQYzOrcu1",
+        bodyUrl: "https://tech.ifeng.com/c/8pBQzYOrcu1",
+        distance: 1
+      }
+    ]);
   });
 });

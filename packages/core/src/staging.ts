@@ -10,6 +10,7 @@ import type {
   ProposedActionKind
 } from "@orca-newsroom/contracts";
 import { parseEditionId, sha256Hex } from "./edition.js";
+import { normalizeNestedWikilinks } from "./handoff.js";
 
 export interface StagedDraftRecord {
   stagedId: string;
@@ -154,7 +155,7 @@ export class StagingQueue {
     if (!Number.isFinite(input.order)) {
       throw new Error("Invalid section order");
     }
-    const trimmed = input.markdown.trim();
+    const trimmed = normalizeNestedWikilinks(input.markdown.trim());
     if (!trimmed) {
       throw new Error("Refused empty section markdown");
     }

@@ -9,8 +9,10 @@ import {
   buildReportLinks,
   compareRankingSnapshots,
   chatCopy,
+  findDriftedSummaryUrls,
   formatChatSummaryWithLinks,
   Handoff,
+  normalizeNestedWikilinks,
   type PendingWork,
   parseEditionId,
   parseMarkdownNote,
@@ -559,7 +561,14 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     eventUpdates: Array<z.infer<typeof eventUpdateSchema>>;
     completeMarker: true;
   }) => {
-    const hash = sha256Hex(params.markdown);
+    const normalizedMarkdown = normalizeNestedWikilinks(params.markdown);
+    if (params.chatSummary?.trim()) {
+      const drifted = findDriftedSummaryUrls(params.chatSummary, normalizedMarkdown);
+      if (drifted.length > 0) {
+        return { driftedUrls: drifted };
+      }
+    }
+    const hash = sha256Hex(normalizedMarkdown);
     const edition = config || context.serverClient || process.env["NEWSROOM_SERVER_URL"]
       ? await client.getEdition(params.editionId) : undefined;
     const latest = await staging.getLatestStagedDraft(params.editionId);
@@ -570,7 +579,7 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
       return { conflict: true as const };
     }
     const finalSummary = params.chatSummary?.trim()
-      ? formatChatSummaryWithLinks(params.chatSummary, params.editionId, vaultRoot)
+      ? formatChatSummaryWithLinks(normalizeNestedWikilinks(params.chatSummary), params.editionId, vaultRoot)
       : undefined;
     const deliveryMode: "full" | "summary" = finalSummary ? "summary" : "full";
     const record = await staging.stageEditionDraft({
@@ -578,7 +587,7 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
       revision: params.revision,
       finalizedAt: new Date().toISOString(),
       preferenceRevision: params.preferenceRevision,
-      markdown: params.markdown,
+      markdown: normalizedMarkdown,
       contentSha256: hash,
       chatSummary: finalSummary,
       deliveryMode,
@@ -629,6 +638,14 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
           eventUpdates: args.event_updates,
           completeMarker: args.complete_marker
         });
+        if ("driftedUrls" in res && res.driftedUrls) {
+          return errJson(
+            "summary_url_drift",
+            `chat_summary 中存在与完整正文仅有轻微字符差异的 URL，请逐字核对后重试：${res.driftedUrls
+              .map((d) => `${d.summaryUrl} != ${d.bodyUrl}`)
+              .join("; ")}`
+          );
+        }
         if (res.conflict) {
           return errJson("revision_conflict", "请核对已归档和暂存稿，修订时递增版本号");
         }
@@ -740,6 +757,14 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
           eventUpdates: assembled.eventUpdates,
           completeMarker: args.complete_marker
         });
+        if ("driftedUrls" in res && res.driftedUrls) {
+          return errJson(
+            "summary_url_drift",
+            `chat_summary 中存在与完整正文仅有轻微字符差异的 URL，请逐字核对后重试：${res.driftedUrls
+              .map((d) => `${d.summaryUrl} != ${d.bodyUrl}`)
+              .join("; ")}`
+          );
+        }
         if (res.conflict) {
           return errJson("revision_conflict", "请核对已归档和暂存稿，修订时递增版本号");
         }
