@@ -7,14 +7,18 @@ import { loadMcpConfig, NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import { editorialSections, type EditionId } from "@orca-newsroom/contracts";
 import {
   buildReportLinks,
+  checkCommunitySectionLinks,
   compareRankingSnapshots,
   chatCopy,
+  extractNormalizedExternalUrls,
   findDriftedSummaryUrls,
   formatChatSummaryWithLinks,
   Handoff,
+  isEmptyPlaceholderSection,
   normalizeEventBlockAnchors,
   normalizeEventId,
   normalizeNestedWikilinks,
+  normalizeRepoUrlKey,
   normalizeReportTags,
   type PendingWork,
   parseEditionId,
@@ -23,6 +27,7 @@ import {
   resolveSafeVaultPath,
   sha256Hex,
   StagingQueue,
+  triageBriefs,
   VaultFtsIndex
 } from "@orca-newsroom/core";
 
@@ -89,6 +94,207 @@ async function readVaultFileSafe(vaultRoot: string, relativePath: string): Promi
   } catch {
     return null;
   }
+}
+
+async function listMarkdownFilesRecursive(rootDir: string, current = rootDir): Promise<string[]> {
+  let entries;
+  try {
+    entries = await fs.readdir(current, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of entries) {
+    const full = path.join(current, e.name);
+    if (e.isDirectory()) {
+      out.push(...(await listMarkdownFilesRecursive(rootDir, full)));
+    } else if (e.isFile() && e.name.endsWith(".md")) {
+      out.push(path.relative(rootDir, full).split(path.sep).join("/"));
+    }
+  }
+  return out;
+}
+
+function shiftYmd(dateYmd: string, deltaDays: number): string {
+  const [y, m, d] = dateYmd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d! + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+function daysBetweenYmd(olderYmd: string, newerYmd: string): number {
+  const older = Date.parse(`${olderYmd}T00:00:00Z`);
+  const newer = Date.parse(`${newerYmd}T00:00:00Z`);
+  if (!Number.isFinite(older) || !Number.isFinite(newer)) return Number.POSITIVE_INFINITY;
+  return Math.round((newer - older) / 86400_000);
+}
+
+function editionRankKey(dateYmd: string, period: "AM" | "PM"): string {
+  return `${dateYmd}-${period === "AM" ? "0" : "1"}`;
+}
+
+function extractOpenSourceSectionBody(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const captured: string[] = [];
+  let inOpenSource = false;
+  for (const line of lines) {
+    const h2 = line.match(/^##\s+(.+)$/);
+    if (h2) {
+      inOpenSource = /开源/.test(h2[1]!);
+    }
+    if (inOpenSource) captured.push(line);
+  }
+  return captured.join("\n");
+}
+
+async function readPreviousEditionReport(vaultRoot: string, editionId: EditionId): Promise<string | null> {
+  const parsed = parseEditionId(editionId);
+  const candidates: Array<{ date: string; label: "日报" | "晚报" }> =
+    parsed.edition === "morning"
+      ? [
+          { date: shiftYmd(parsed.date, -1), label: "晚报" },
+          { date: shiftYmd(parsed.date, -1), label: "日报" }
+        ]
+      : [
+          { date: parsed.date, label: "日报" },
+          { date: shiftYmd(parsed.date, -1), label: "晚报" }
+        ];
+  for (const cand of candidates) {
+    const [year, month] = cand.date.split("-");
+    const rel = `01-每日资讯/${year}/${month}/${cand.date} ${cand.label}.md`;
+    const raw = await readVaultFileSafe(vaultRoot, rel);
+    if (raw) {
+      return parseMarkdownNote(raw).body;
+    }
+  }
+  return null;
+}
+
+async function buildBriefVaultLinkMap(vaultRoot: string, editionId?: EditionId): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const months = new Set<string>();
+  if (editionId) {
+    const parsed = parseEditionId(editionId);
+    months.add(`${parsed.year}/${parsed.month}`);
+    const prev = shiftYmd(parsed.date, -1);
+    months.add(`${prev.slice(0, 4)}/${prev.slice(5, 7)}`);
+  } else {
+    const now = new Date();
+    const y = now.getUTCFullYear();
+    const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+    months.add(`${y}/${m}`);
+  }
+
+  for (const ym of months) {
+    const dir = resolveSafeVaultPath(vaultRoot, `02-原始简报/${ym}`);
+    const files = await listMarkdownFilesRecursive(dir);
+    for (const rel of files) {
+      const raw = await readVaultFileSafe(vaultRoot, `02-原始简报/${ym}/${rel}`);
+      if (!raw) continue;
+      const parsed = parseMarkdownNote(raw);
+      const issueId = parsed.frontmatter["issue_id"];
+      if (typeof issueId === "string" && issueId.trim()) {
+        map.set(issueId.trim(), `02-原始简报/${ym}/${rel.replace(/\.md$/, "")}`);
+      }
+    }
+  }
+  return map;
+}
+
+interface RecentArchiveUrlIndex {
+  articleUrls: Map<string, string>;
+  openSourceRepos: Map<string, string>;
+  trackedEventUrls: Set<string>;
+}
+
+async function loadRecentArchiveUrlIndex(
+  vaultRoot: string,
+  currentEditionId: EditionId,
+  options: { articleDays?: number; openSourceDays?: number } = {}
+): Promise<RecentArchiveUrlIndex> {
+  const articleDays = options.articleDays ?? 14;
+  const openSourceDays = options.openSourceDays ?? 30;
+  const current = parseEditionId(currentEditionId);
+  const currentRank = editionRankKey(current.date, current.period);
+  const currentLabel = `${current.date} ${current.edition === "morning" ? "日报" : "晚报"}`;
+
+  const articleUrls = new Map<string, string>();
+  const openSourceRepos = new Map<string, string>();
+  const trackedEventUrls = new Set<string>();
+
+  // 1. Collect URLs from active tracked events so ongoing event links aren't falsely flagged
+  const eventsDir = resolveSafeVaultPath(vaultRoot, "04-事件追踪");
+  for (const rel of await listMarkdownFilesRecursive(eventsDir)) {
+    const raw = await readVaultFileSafe(vaultRoot, `04-事件追踪/${rel}`);
+    if (!raw) continue;
+    const parsed = parseMarkdownNote(raw);
+    const state = String(parsed.frontmatter["state"] ?? "");
+    if (state === "已归档" || state === "已终止" || state === "已证伪") continue;
+    for (const ref of extractNormalizedExternalUrls(parsed.body)) {
+      trackedEventUrls.add(ref.normalizedUrl);
+    }
+  }
+
+  // 2. Scan archived reports strictly prior to currentEditionId
+  const reportsDir = resolveSafeVaultPath(vaultRoot, "01-每日资讯");
+  const reportFiles = (await listMarkdownFilesRecursive(reportsDir)).sort().reverse();
+  for (const rel of reportFiles) {
+    const m = path.basename(rel).match(/^(\d{4}-\d{2}-\d{2}) (日报|晚报)\.md$/);
+    if (!m) continue;
+    const fileDate = m[1]!;
+    const filePeriod: "AM" | "PM" = m[2] === "日报" ? "AM" : "PM";
+    const fileLabel = `${fileDate} ${m[2]}`;
+    if (editionRankKey(fileDate, filePeriod) >= currentRank) continue;
+
+    const delta = daysBetweenYmd(fileDate, current.date);
+    if (delta < 0 || delta > Math.max(articleDays, openSourceDays)) continue;
+
+    const raw = await readVaultFileSafe(vaultRoot, `01-每日资讯/${rel}`);
+    if (!raw) continue;
+    const body = parseMarkdownNote(raw).body;
+
+    if (delta <= articleDays) {
+      for (const ref of extractNormalizedExternalUrls(body)) {
+        if (!ref.pathname || ref.pathname === "/") continue;
+        if (!articleUrls.has(ref.normalizedUrl)) {
+          articleUrls.set(ref.normalizedUrl, fileLabel);
+        }
+      }
+    }
+
+    if (delta <= openSourceDays) {
+      const osBody = extractOpenSourceSectionBody(body);
+      for (const ref of extractNormalizedExternalUrls(osBody)) {
+        const repoKey = normalizeRepoUrlKey(ref.normalizedUrl);
+        if (repoKey && !openSourceRepos.has(repoKey)) {
+          openSourceRepos.set(repoKey, fileLabel);
+        }
+      }
+    }
+  }
+
+  // 3. Scan `06-知识收藏/开源项目发现清单.md` for 30-day open-source picks
+  const osListRaw = await readVaultFileSafe(vaultRoot, "06-知识收藏/开源项目发现清单.md");
+  if (osListRaw) {
+    const osBody = parseMarkdownNote(osListRaw).body;
+    for (const line of osBody.split(/\r?\n/)) {
+      const rowMatch = line.match(/^\|\s*(\d{4}-\d{2}-\d{2})\s*\|[^|]*\]\((https?:\/\/[^)]+)\)/);
+      if (!rowMatch) continue;
+      const rowDate = rowMatch[1]!;
+      const rowUrl = rowMatch[2]!;
+      if (line.includes(`[[${currentLabel}]]`)) continue;
+      const delta = daysBetweenYmd(rowDate, current.date);
+      if (delta < 0 || delta > openSourceDays) continue;
+      const repoKey = normalizeRepoUrlKey(rowUrl);
+      if (repoKey && !openSourceRepos.has(repoKey)) {
+        openSourceRepos.set(repoKey, `开源项目发现清单（${rowDate}）`);
+      }
+    }
+  }
+
+  return { articleUrls, openSourceRepos, trackedEventUrls };
 }
 
 export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpServer {
@@ -333,7 +539,7 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     "get_briefs",
     {
       description:
-        "只读：依来源、频道或期次分页查询 iDaily、AIHOT 日报等原始简报与修订版本。数量较多时可用 headlines_only=true 浏览目录，或按 source / offset 翻页避免遗漏。",
+        "只读：依来源、频道或期次分页查询 iDaily、AIHOT 日报等原始简报与修订版本。编发早晚报时推荐传 edition_id + triage=true，自动完成跨期/主库/频道间三层粗去重、附带精确原件双链路径，并筛出重点频道中主库遗漏、待反查一手原文晋升主栏的候选线索；浏览目录可用 headlines_only=true。",
       inputSchema: {
         source: z.string().optional(),
         channel: z.string().optional(),
@@ -341,11 +547,15 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         since: z.string().optional(),
         until: z.string().optional(),
         headlines_only: z.boolean().optional(),
+        triage: z
+          .boolean()
+          .optional()
+          .describe("开启三层去重预处理与主栏晋升候选筛选（推荐早晚报配合 edition_id 与 limit=200 使用）"),
         limit: z.number().int().min(1).max(200).optional(),
         offset: z.number().int().min(0).optional()
       }
     },
-    async ({ source, channel, edition_id, since, until, headlines_only, limit, offset }) => {
+    async ({ source, channel, edition_id, since, until, headlines_only, triage, limit, offset }) => {
       try {
         let effectiveSince = since;
         let effectiveUntil = until;
@@ -369,6 +579,57 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         const matched = manifestIssueIds
           ? res.briefs.filter((b) => manifestIssueIds.has(b.issueId))
           : res.briefs;
+
+        if (triage) {
+          const mainPoolHeadlines: string[] = [];
+          if (edition_id) {
+            try {
+              for (let edOffset = 0; edOffset < 500; edOffset += 100) {
+                const edPage = await client.searchEditorial({
+                  editionId: edition_id as EditionId,
+                  limit: 100,
+                  offset: edOffset
+                });
+                for (const item of edPage.items) {
+                  if (item.title) mainPoolHeadlines.push(item.title);
+                }
+                if (edPage.items.length < 100 || edOffset + edPage.items.length >= edPage.total) {
+                  break;
+                }
+              }
+            } catch {
+              // Degrade cleanly if editorial index is unavailable
+            }
+          }
+
+          const previousReportMarkdown =
+            vaultRoot && edition_id ? (await readPreviousEditionReport(vaultRoot, edition_id as EditionId)) ?? undefined : undefined;
+          const vaultLinkByIssueId = vaultRoot
+            ? await buildBriefVaultLinkMap(vaultRoot, edition_id as EditionId | undefined)
+            : undefined;
+
+          const triageResult = triageBriefs({
+            briefs: matched,
+            mainPoolHeadlines,
+            previousReportMarkdown,
+            vaultLinkByIssueId
+          });
+
+          const briefSummaries = matched.map(({ rawMarkdown, ...rest }) => ({
+            ...rest,
+            ...(vaultLinkByIssueId?.get(rest.issueId) ? { vaultLink: vaultLinkByIssueId.get(rest.issueId) } : {}),
+            summary: rawMarkdown.replace(/\s+/g, " ").trim().slice(0, 160)
+          }));
+
+          return okJson({
+            briefs: briefSummaries,
+            count: briefSummaries.length,
+            hasMore: Boolean(res.hasMore),
+            ...(res.nextOffset !== undefined ? { nextOffset: res.nextOffset } : {}),
+            triage: triageResult
+          });
+        }
+
         const briefs = headlines_only
           ? matched.map(({ rawMarkdown, ...rest }) => ({
               ...rest,
@@ -653,12 +914,41 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         chat_summary: z.string().trim().min(1).optional(),
         tags: z.array(z.string().trim().min(1)).optional(),
         open_source_picks: z.array(openSourcePickSchema).default([]),
+        override_repeat_urls: z
+          .array(z.string().url())
+          .optional()
+          .describe("仅在某项目或长文确有重大新版本/新进展需要破例复推时，显式列出允许放行的 URL"),
         complete_marker: z.literal(true),
         event_updates: z.array(eventUpdateSchema).default([])
       }
     },
     async (args) => {
       try {
+        if (vaultRoot && args.open_source_picks.length > 0) {
+          const overrides = new Set(
+            (args.override_repeat_urls ?? []).flatMap((u) => {
+              const refs = extractNormalizedExternalUrls(u);
+              const repo = normalizeRepoUrlKey(u);
+              return [...refs.map((r) => r.normalizedUrl), ...(repo ? [repo] : [])];
+            })
+          );
+          const recent = await loadRecentArchiveUrlIndex(vaultRoot, args.edition_id as EditionId);
+          const duplicatePicks: string[] = [];
+          for (const pick of args.open_source_picks) {
+            const repoKey = normalizeRepoUrlKey(pick.repoUrl);
+            if (!repoKey || overrides.has(repoKey)) continue;
+            const seenIn = recent.openSourceRepos.get(repoKey);
+            if (seenIn) {
+              duplicatePicks.push(`${pick.name} (${repoKey}) 已在 ${seenIn} 推荐过`);
+            }
+          }
+          if (duplicatePicks.length > 0) {
+            return errJson(
+              "duplicate_open_source_pick",
+              `近 30 天已推荐过以下开源项目，请更换新项目（若确有重大版本更新可显式传入 override_repeat_urls）：${duplicatePicks.join("；")}`
+            );
+          }
+        }
         const res = await stageCompleteDraft({
           editionId: args.edition_id as EditionId,
           revision: args.revision,
@@ -736,11 +1026,106 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
         title: z.string().trim().min(1).optional(),
         markdown: z.string().trim().min(1),
         event_updates: z.array(eventUpdateSchema).default([]),
-        open_source_picks: z.array(openSourcePickSchema).default([])
+        open_source_picks: z.array(openSourcePickSchema).default([]),
+        override_repeat_urls: z
+          .array(z.string().url())
+          .optional()
+          .describe("仅在某开源项目或讨论/长文确有重大版本或实质新进展时，显式列出允许跨期放行的 URL")
       }
     },
     async (args) => {
       try {
+        if (isEmptyPlaceholderSection(args.section_key, args.markdown)) {
+          return errJson(
+            "empty_placeholder_section",
+            `${args.section_key} 在无新增内容或取数失败时请直接跳过该章节，只在文末折叠附录说明，不要写入无链接空占位节。`
+          );
+        }
+
+        const communityCheck = checkCommunitySectionLinks(args.section_key, args.markdown);
+        if (!communityCheck.ok) {
+          return errJson("missing_community_thread_links", communityCheck.reason);
+        }
+
+        if (vaultRoot) {
+          const sectionKeyLower = args.section_key.toLowerCase();
+          const isOpenSourceSection = sectionKeyLower === "open_source" || sectionKeyLower === "cn_open_source";
+          const isCommunityOrDeepRead =
+            sectionKeyLower === "overseas_community" ||
+            sectionKeyLower === "cn_forums" ||
+            sectionKeyLower === "deep_reads";
+
+          if (isOpenSourceSection || args.open_source_picks.length > 0 || isCommunityOrDeepRead) {
+            const overrides = new Set(
+              (args.override_repeat_urls ?? []).flatMap((u) => {
+                const refs = extractNormalizedExternalUrls(u);
+                const repo = normalizeRepoUrlKey(u);
+                return [...refs.map((r) => r.normalizedUrl), ...(repo ? [repo] : [])];
+              })
+            );
+            const eventEvidenceUrls = new Set(
+              args.event_updates.flatMap((ev) =>
+                ev.evidenceUrls.flatMap((u) => extractNormalizedExternalUrls(u).map((r) => r.normalizedUrl))
+              )
+            );
+            const recent = await loadRecentArchiveUrlIndex(vaultRoot, args.edition_id as EditionId);
+
+            if (isOpenSourceSection || args.open_source_picks.length > 0) {
+              const candidateRepos = new Map<string, string>();
+              for (const pick of args.open_source_picks) {
+                const repoKey = normalizeRepoUrlKey(pick.repoUrl);
+                if (repoKey) candidateRepos.set(repoKey, pick.name);
+              }
+              if (isOpenSourceSection) {
+                for (const ref of extractNormalizedExternalUrls(args.markdown)) {
+                  const repoKey = normalizeRepoUrlKey(ref.normalizedUrl);
+                  if (repoKey && !candidateRepos.has(repoKey)) {
+                    candidateRepos.set(repoKey, ref.rawUrl);
+                  }
+                }
+              }
+              const duplicatePicks: string[] = [];
+              for (const [repoKey, label] of candidateRepos.entries()) {
+                if (overrides.has(repoKey)) continue;
+                const seenIn = recent.openSourceRepos.get(repoKey);
+                if (seenIn) {
+                  duplicatePicks.push(`${label} (${repoKey}) 已在 ${seenIn} 推荐过`);
+                }
+              }
+              if (duplicatePicks.length > 0) {
+                return errJson(
+                  "duplicate_open_source_pick",
+                  `近 30 天已推荐过以下开源项目，请替换为未推荐的新项目（若确有重大版本重构可显式传入 override_repeat_urls）：${duplicatePicks.join("；")}`
+                );
+              }
+            }
+
+            if (isCommunityOrDeepRead) {
+              const duplicateArticles: string[] = [];
+              for (const ref of extractNormalizedExternalUrls(args.markdown)) {
+                if (!ref.pathname || ref.pathname === "/") continue;
+                if (
+                  overrides.has(ref.normalizedUrl) ||
+                  eventEvidenceUrls.has(ref.normalizedUrl) ||
+                  recent.trackedEventUrls.has(ref.normalizedUrl)
+                ) {
+                  continue;
+                }
+                const seenIn = recent.articleUrls.get(ref.normalizedUrl);
+                if (seenIn) {
+                  duplicateArticles.push(`${ref.rawUrl} 已在 ${seenIn} 出现过`);
+                }
+              }
+              if (duplicateArticles.length > 0) {
+                return errJson(
+                  "duplicate_recent_url",
+                  `${args.section_key} 中包含近 14 天已报道/推荐过的链接，请更换新素材（若确有实质新进展可显式传入 override_repeat_urls）：${duplicateArticles.join("；")}`
+                );
+              }
+            }
+          }
+        }
+
         const summary = await staging.upsertDraftSection({
           editionId: args.edition_id as EditionId,
           revision: args.revision,

@@ -19,7 +19,7 @@
 
 ## 三、Follow Builders 深度利用
 
-- 每期早晚报都应执行 `follow-builders` Skill 的 `scripts/prepare-digest.js`，获取 26 位一线 AI/开发 Builder 的 X 动态、Anthropic/Claude 工程博客以及 Latent Space、Training Data、No Priors、Unsupervised Learning、The MAD Podcast、AI & I 等播客更新。
+- 每期早晚报优先通过 `search_articles`（当期 `edition_id`、`source_id: "follow-builders:x"` / `"follow-builders:blogs"` / `"follow-builders:podcasts"`）读取云端服务端稳定采集的 26 位一线 AI/开发 Builder 的 X 动态、工程博客与播客更新；需要完整播客转录文本或服务端无更新时，再用本机 `follow-builders` Skill 的 `scripts/prepare-digest.js` 补充。
 - **严格跨期去重**：先对照上一期报告（`get_report`），**已报道过的 X 原帖和数天前的往期播客一律不再整段重讲**；只收录自上期截稿以来真正新增的动态、博客与新播客（若无新播客则只写新增 X 动态与博客，不硬凑旧期）。
 - **早报**设专门小节「一线 Builder 动态与播客精选」：
   - 将新增 X 动态按技术议题或实战观察归类提炼（不机械罗列碎帖），写清作者、核心观点或实战案例、发布时间与原帖链接，明确区分个人经验与行业普遍结论。
@@ -55,7 +55,7 @@
 
 ## 六、iDaily 简报双层处理（深度消化 + 原味精选，严禁二次报菜名与跨频道重复）
 
-对照 `manifest.briefIssueIds`，调用 `get_briefs`（传 `edition_id`、`limit=200`，若 `hasMore=true` 按 `nextOffset` 翻页）读全当期收到的全部简报。**核心原则：iDaily 本身已是总结好的逐条干货，绝对不要再拿它做二次压缩变成空洞的“综述了 A、B、C、D”报菜名！**
+对照 `manifest.briefIssueIds`，调用 `get_briefs`（传 `edition_id`、`limit=200`、`triage=true`，若 `hasMore=true` 按 `nextOffset` 翻页）读全当期收到的全部简报。工具会自动与上期报告、当期主文章池及同批频道做三层粗去重，给出 `triage.promotionCandidates`（主库遗漏的重点频道高价值候选）与 `triage.channels`（每频道净条目及精确 `vaultLink`）。**核心原则：iDaily 本身已是总结好的逐条干货，绝对不要再拿它做二次压缩变成空洞的“综述了 A、B、C、D”报菜名！**
 
 1. **高价值线索反查晋升（每期至少挑 3–5 条融入主栏目）**：
    - 重点排查 iDaily 的 `开发`、`人工智能`、`安全`、`科技`、`政务`、`财经` 及核心科技公司频道中主库尚未覆盖的高价值条目（如主流框架停更/转维护、大厂新开源与云服务架构变更、操作系统底层硬性门槛、高危安全公告、关键金融政策）。

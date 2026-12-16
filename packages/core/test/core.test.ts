@@ -1,18 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+  checkCommunitySectionLinks,
   compareRankingSnapshots,
   detectNoteKind,
+  extractNormalizedExternalUrls,
   formatDateInTimeZone,
   formatEditionId,
+  isEmptyPlaceholderSection,
   normalizeEventBlockAnchors,
   normalizeExternalUrl,
   normalizeNfc,
+  normalizeRepoUrlKey,
+  parseBriefBullets,
   parseEditionId,
   parseMarkdownNote,
   resolveSafeVaultPath,
   sanitizeFilenameSegment,
   sha256Hex,
-  stringifyMarkdownNote
+  stringifyMarkdownNote,
+  triageBriefs
 } from "../src/index.js";
 import type { RankingBoardSnapshot } from "@orca-newsroom/contracts";
 
@@ -157,5 +163,82 @@ describe("normalizeEventBlockAnchors", () => {
     expect(out).toContain("[报道](https://example.org/g20) ^ev-g20-miami-summit-2026");
     expect(out).toContain("[[2026-12-15 日报#^g20-miami-summit-2026|旧链]]");
     expect(out).toContain("已有标准锚点 ^ev-nemesiis-cve-2026-142748");
+  });
+});
+
+describe("brief triage & section validation helpers", () => {
+  it("triages iDaily briefs against previous report, main pool, and cross-channel duplicates while surfacing promotion candidates", () => {
+    const devRaw = [
+      "# 开发",
+      "",
+      "- **AWS 宣布 Aurora PostgreSQL 与 S3 表的集成**：亚马逊云服务发布新功能，打通事务数据库与数据湖表格式。",
+      "- **Google 发布 Lyria 4 音乐生成模型**：提供更强的音乐结构与分段控制能力。"
+    ].join("\n");
+    const techRaw = [
+      "# 科技",
+      "",
+      "- **Meta 遭法国重罚 2.75 亿欧元**：欧洲反垄断机构剑指广告与 AI 业务。",
+      "- **AWS 宣布 Aurora PostgreSQL 与 S3 表的集成**：重复出现在科技频道。"
+    ].join("\n");
+    const govRaw = [
+      "# 政务",
+      "",
+      "- **国务院公布《生产安全事故隐患排查治理条例》**：自 2027 年 1 月 1 日起施行。"
+    ].join("\n");
+
+    expect(parseBriefBullets(devRaw)).toHaveLength(2);
+    const triaged = triageBriefs({
+      briefs: [
+        { source: "iDaily", channel: "开发", issueId: "id-dev", revision: 1, title: "开发", receivedAt: "2026-12-16T00:03:00Z", rawMarkdown: devRaw },
+        { source: "iDaily", channel: "科技", issueId: "id-tech", revision: 1, title: "科技", receivedAt: "2026-12-16T00:03:00Z", rawMarkdown: techRaw },
+        { source: "iDaily", channel: "政务", issueId: "id-gov", revision: 1, title: "政务", receivedAt: "2026-12-16T00:04:00Z", rawMarkdown: govRaw }
+      ],
+      mainPoolHeadlines: ["Google DeepMind 推出 Lyria 4 音乐生成模型"],
+      previousReportMarkdown: "## 国内政策法规\n\n国务院公布《生产安全事故隐患排查治理条例》，2027 年起施行。",
+      vaultLinkByIssueId: new Map([["id-dev", "02-原始简报/2026/12/2026-12-16 0803 iDaily 开发"]])
+    });
+
+    expect(triaged.stats).toMatchObject({
+      totalBriefs: 3,
+      totalItems: 5,
+      keptItems: 2,
+      skippedPreviousEdition: 1,
+      skippedMainPool: 1,
+      skippedCrossChannel: 1
+    });
+    expect(triaged.promotionCandidates.map((c) => c.headline)).toEqual(
+      expect.arrayContaining(["AWS 宣布 Aurora PostgreSQL 与 S3 表的集成", "Meta 遭法国重罚 2.75 亿欧元"])
+    );
+    expect(triaged.channels.find((c) => c.channel === "开发")?.vaultLink).toBe(
+      "02-原始简报/2026/12/2026-12-16 0803 iDaily 开发"
+    );
+  });
+
+  it("normalizes repo keys, enforces community thread links, and catches empty placeholder sections", () => {
+    expect(normalizeRepoUrlKey("https://github.com/t8y2/motty/releases/tag/v1.0")).toBe(
+      "https://github.com/t8y2/motty"
+    );
+    expect(normalizeRepoUrlKey("https://github.com/trending")).toBeNull();
+    expect(
+      extractNormalizedExternalUrls("[帖](https://www.v2ex.com/t/1264792#reply0)").map((u) => u.normalizedUrl)
+    ).toEqual(["https://www.v2ex.com/t/1264792"]);
+
+    expect(checkCommunitySectionLinks("overseas_community", "## 海外社区\n\n- [Oxide](https://rfd.shared.oxide.computer/rfd/0801)").ok).toBe(false);
+    expect(checkCommunitySectionLinks("overseas_community", "## 海外社区\n\n- [HN 热议](https://news.ycombinator.com/item?id=50895017)").ok).toBe(true);
+    expect(checkCommunitySectionLinks("cn_forums", "## 国内论坛\n\n- 大家今天聊了很多 AI 质量问题。").ok).toBe(false);
+    expect(checkCommunitySectionLinks("cn_forums", "## 国内论坛\n\n- [V2EX 讨论](https://www.v2ex.com/t/1264729)").ok).toBe(true);
+
+    expect(
+      isEmptyPlaceholderSection(
+        "follow_builders",
+        "## 一线 Builder 动态与播客精选\n\n本期未取得可核验的一线 Builder 新增内容，本节不以旧帖或往期节目补空。"
+      )
+    ).toBe(true);
+    expect(
+      isEmptyPlaceholderSection(
+        "follow_builders",
+        "## 一线 Builder 动态与播客精选\n\nSwyx 分享 Harbor 评测观察。[原帖](https://x.com/swyx/status/1)"
+      )
+    ).toBe(false);
   });
 });

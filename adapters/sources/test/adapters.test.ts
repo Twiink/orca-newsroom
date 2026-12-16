@@ -215,6 +215,93 @@ describe("FollowBuilders & AIHOT adapters", () => {
     expect(items[0]?.canonicalUrl).toBe("https://x.com/a/status/1");
   });
 
+  it("parses upstream nested x/blogs/podcasts feeds and falls back to GitHub Contents API", async () => {
+    const requested: string[] = [];
+    const adapter = new FollowBuildersSourceAdapter({
+      fetchImpl: async (input) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.includes("raw.githubusercontent.com") && url.endsWith("feed-x.json")) {
+          return new Response("upstream timeout", { status: 502 });
+        }
+        if (url.includes("api.github.com") && url.endsWith("feed-x.json")) {
+          return jsonResponse({
+            generatedAt: "2026-12-16T06:26:44.997Z",
+            x: [
+              {
+                name: "Swyx",
+                handle: "swyx",
+                tweets: [
+                  {
+                    id: "2132969891343090109",
+                    text: "Covering Harbor and TerminalBench on the pod",
+                    createdAt: "2026-12-15T22:43:45.000Z",
+                    url: "https://x.com/swyx/status/2132969891343090109",
+                    likes: 56,
+                    retweets: 1,
+                    replies: 21
+                  }
+                ]
+              }
+            ]
+          });
+        }
+        if (url.endsWith("feed-blogs.json")) {
+          return jsonResponse({
+            blogs: [
+              {
+                name: "Anthropic Engineering",
+                title: "Harness Design for Long-Running Apps",
+                url: "https://www.anthropic.com/engineering/harness-design",
+                publishedAt: "2026-12-16T01:00:00Z",
+                summary: "Practical notes on long-running agent harnesses."
+              }
+            ]
+          });
+        }
+        if (url.endsWith("feed-podcasts.json")) {
+          return jsonResponse({
+            podcasts: [
+              {
+                name: "Latent Space",
+                title: "How Harbor Became the Standard for AI Agent Evals",
+                guid: "ep-harbor-1",
+                url: "https://www.youtube.com/@LatentSpacePod",
+                publishedAt: "2026-12-15T21:51:03.000Z",
+                transcript: "Hey everyone, we are back to discuss agent evals."
+              }
+            ]
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }
+    });
+
+    const descriptors = await adapter.describe();
+    expect(descriptors.map((d) => d.id)).toEqual([
+      "follow-builders:x",
+      "follow-builders:blogs",
+      "follow-builders:podcasts"
+    ]);
+
+    const { items } = await adapter.fetchArticles();
+    expect(requested.some((u) => u.includes("api.github.com/repos/zarazhangrui/follow-builders/contents/feed-x.json"))).toBe(true);
+    expect(items).toHaveLength(3);
+    expect(items.find((i) => i.sourceId === "follow-builders:x")).toMatchObject({
+      id: "x-2132969891343090109",
+      author: "Swyx (@swyx)",
+      publishedAt: "2026-12-15T22:43:45.000Z"
+    });
+    expect(items.find((i) => i.sourceId === "follow-builders:blogs")).toMatchObject({
+      title: "Anthropic Engineering: Harness Design for Long-Running Apps",
+      canonicalUrl: "https://www.anthropic.com/engineering/harness-design"
+    });
+    expect(items.find((i) => i.sourceId === "follow-builders:podcasts")).toMatchObject({
+      title: "Latent Space: How Harbor Became the Standard for AI Agent Evals",
+      publishedAt: "2026-12-15T21:51:03.000Z"
+    });
+  });
+
   it("sends compression headers and enforces hourly rate budget for AIHOT", async () => {
     let seenEncoding = "";
     const adapter = new AihotSourceAdapter({

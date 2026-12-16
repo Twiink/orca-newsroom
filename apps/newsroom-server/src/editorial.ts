@@ -35,6 +35,7 @@ function freshness(a: ArticleCandidate, start: number, end: number): EditorialCa
 }
 
 function articleKey(a: ArticleCandidate): string {
+  if (a.sourceId === "follow-builders:podcasts") return `${a.sourceAdapter}:${a.id}`;
   let url: URL;
   try { url = new URL(normalizeExternalUrl(a.canonicalUrl)); }
   catch { return `${a.sourceAdapter}:${a.id}`; }

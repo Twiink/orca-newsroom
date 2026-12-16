@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { EditionId } from "@orca-newsroom/contracts";
 import { parseEditionId, sha256Hex } from "./edition.js";
+import { normalizeExternalUrl } from "./url.js";
 
 export type BreakingDecision = {
   candidateKey: string;
@@ -310,4 +311,174 @@ export function findDriftedSummaryUrls(summary: string, fullMarkdown: string): D
   }
 
   return drifted;
+}
+
+export interface NormalizedExternalUrlRef {
+  rawUrl: string;
+  normalizedUrl: string;
+  host: string;
+  pathname: string;
+}
+
+const NON_REPO_TOP_LEVEL = new Set([
+  "topics",
+  "trending",
+  "explore",
+  "search",
+  "orgs",
+  "settings",
+  "features",
+  "sponsors",
+  "marketplace",
+  "pricing",
+  "login",
+  "signup",
+  "about",
+  "collections",
+  "events"
+]);
+
+const CODE_FORGE_HOSTS = new Set(["github.com", "gitlab.com", "codeberg.org", "gitee.com"]);
+
+const OVERSEAS_COMMUNITY_HOSTS = [
+  "news.ycombinator.com",
+  "lobste.rs",
+  "discuss.huggingface.co",
+  "reddit.com",
+  "dev.to"
+];
+
+const CN_FORUM_HOSTS = [
+  "v2ex.com",
+  "nodeseek.com",
+  "juejin.cn",
+  "nowcoder.com",
+  "newsmth.net",
+  "mysmth.net",
+  "52pojie.cn",
+  "chongbuluo.com",
+  "sspai.com",
+  "solidot.org",
+  "zhihu.com",
+  "segmentfault.com",
+  "rustcc.cn",
+  "ruby-china.org",
+  "cnblogs.com",
+  "linux.do",
+  "oschina.net"
+];
+
+function matchesDomainList(host: string, domains: string[]): boolean {
+  const lower = host.toLowerCase();
+  return domains.some((d) => lower === d || lower.endsWith(`.${d}`));
+}
+
+/**
+ * 提取 Markdown 中所有规范化外部 HTTP(S) URL（去掉追踪参数与 `#fragment`，便于跨期去重比对）。
+ */
+export function extractNormalizedExternalUrls(markdown: string): NormalizedExternalUrlRef[] {
+  const seen = new Set<string>();
+  const refs: NormalizedExternalUrlRef[] = [];
+  for (const rawUrl of extractHttpUrls(markdown)) {
+    try {
+      const normalized = normalizeExternalUrl(rawUrl);
+      const parsed = new URL(normalized);
+      parsed.hash = "";
+      const key = parsed.toString();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      refs.push({
+        rawUrl,
+        normalizedUrl: key,
+        host: parsed.hostname.toLowerCase(),
+        pathname: parsed.pathname
+      });
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return refs;
+}
+
+/**
+ * 将代码托管平台仓库链接规整为 `https://<host>/<owner>/<repo>` 以便 30 天开源去重。
+ */
+export function normalizeRepoUrlKey(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(normalizeExternalUrl(rawUrl));
+    const host = parsed.hostname.toLowerCase();
+    if (!CODE_FORGE_HOSTS.has(host)) return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length < 2) return null;
+    const owner = segments[0]!.toLowerCase();
+    if (NON_REPO_TOP_LEVEL.has(owner)) return null;
+    const repo = segments[1]!.replace(/\.git$/i, "").toLowerCase();
+    if (!repo) return null;
+    return `https://${host}/${owner}/${repo}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 校验社区讨论板块是否包含对应开发者社区的真实原帖链接，避免退化为无链接导语或纯长文列表。
+ */
+export function checkCommunitySectionLinks(
+  sectionKey: string,
+  markdown: string
+): { ok: true } | { ok: false; reason: string } {
+  const key = sectionKey.toLowerCase();
+  if (key !== "overseas_community" && key !== "cn_forums") {
+    return { ok: true };
+  }
+  const urls = extractNormalizedExternalUrls(markdown);
+  if (key === "overseas_community") {
+    const hasCommunityLink = urls.some(
+      (u) =>
+        matchesDomainList(u.host, OVERSEAS_COMMUNITY_HOSTS) ||
+        (u.host === "github.com" && /\/discussions(?:\/|$)/i.test(u.pathname))
+    );
+    if (!hasCommunityLink) {
+      return {
+        ok: false,
+        reason:
+          "overseas_community 章节必须包含至少 1 条海外开发者社区原帖链接（如 news.ycombinator.com、lobste.rs、discuss.huggingface.co、reddit.com 或 GitHub Discussions），不得退化为无链接泛评或纯长文列表。"
+      };
+    }
+    return { ok: true };
+  }
+
+  const hasCnForumLink = urls.some((u) => matchesDomainList(u.host, CN_FORUM_HOSTS));
+  if (!hasCnForumLink) {
+    return {
+      ok: false,
+      reason:
+        "cn_forums 章节必须包含至少 1 条国内开发者社区/论坛原帖链接（如 v2ex.com、nodeseek.com、juejin.cn、52pojie.cn、solidot.org、sspai.com、zhihu.com 等），不得无链凑数。"
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * 拦截 `follow_builders` / `benefits` 等可选板块在无内容或取数失败时被写成无链接空占位节。
+ */
+export function isEmptyPlaceholderSection(sectionKey: string, markdown: string): boolean {
+  const key = sectionKey.toLowerCase();
+  if (key !== "follow_builders" && key !== "benefits") {
+    return false;
+  }
+  if (extractNormalizedExternalUrls(markdown).length > 0) {
+    return false;
+  }
+  const body = markdown
+    .split(/\r?\n/)
+    .filter((line) => !/^#{1,6}\s+/.test(line.trim()))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!body) return true;
+  return (
+    body.length < 240 &&
+    /(?:未取得|取数失败|未能获取|无新增|暂无|没有新增|无合格|本节不以旧帖|不留空占位|未单列|无更新)/.test(body)
+  );
 }

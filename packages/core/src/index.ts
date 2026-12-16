@@ -7,4 +7,5 @@ export * from "./fts.js";
 export * from "./staging.js";
 export * from "./handoff.js";
 export * from "./breaking.js";
+export * from "./briefs.js";
 export * from "./segment.js";

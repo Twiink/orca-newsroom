@@ -13,7 +13,7 @@
 ### 1. 读取当期上下文、早报与全量简报
 - 调用 `get_watchlist`、`get_edition`（`YYYY-MM-DD-PM`）和 `get_report`（当日 `YYYY-MM-DD-AM`）。若晚报已送达即结束；若缺晚报清单则说明缺口并暂停交稿。若仅缺早报，继续编写完整晚报，正文自然转为日间快讯与重点事件复盘，仅在文末折叠附录中注明当日早报缺失。
 - 逐条核对当日早报标注的「今晚回看」与待确认事项：有新证据或更正时引用早报关键结论并写明变化；仅增加转载时合并来源链接不重复铺陈背景。
-- 调用 `get_event_timeline` 检索持续事件；调用 `get_briefs`（传 `edition_id`、`limit=200`，若 `hasMore=true` 按 `nextOffset` 翻页）读全白天收到的**全部简报**（包括 AIHOT 日报及 iDaily 全部主题频道）。
+- 调用 `get_event_timeline` 检索持续事件；调用 `get_briefs`（传 `edition_id`、`limit=200`、`triage=true`，若 `hasMore=true` 按 `nextOffset` 翻页）读全白天收到的**全部简报**（包括 AIHOT 日报及 iDaily 全部主题频道），直接利用返回的 `triage.promotionCandidates`（主库遗漏高价值候选）与 `triage.channels`（已粗去重并附精确 `vaultLink`）。
 
 ### 2. 分源深度取材与核实
 - **文章库全栏扫描**：按 `manifest.editorial.sections` 使用 `search_articles`（`edition_id`、`section`、`headlines_only=true`、`limit=100`）逐栏分页读全；重点覆盖国内 23 路部委直采、国家统计局、国内大厂工程博客与 16 路开源 Release、中新网、澎湃及日间全球重点开发/AI/安全/要闻，关闭 `headlines_only` 核查 `evidence` 与 `get_article` 原文。
@@ -22,8 +22,8 @@
   - 开源与实用发现：`hellogithub`、`github-trending-today`、`product-hunt` 等（近 30 天用 `search_archive` 去重）；
   - 国内财经与市场：`cls`（电报/深度/热门）、`jin10`、`gelonghui`、`fastbull`、`xueqiu` 等；
   - 有早报快照且 `comparable: true` 的可比榜单可调用 `compare_rankings` 发现显著异动并自然融入报道（不在正文里干巴巴说明不可比技术原因，留到折叠附录）。
-- **Follow Builders 与 AIHOT**：执行 `follow-builders` 的 `scripts/prepare-digest.js` 核对日间新增 X 动态、工程博客与播客，**与当日早报严格去重**，已报道过的旧帖和往期播客不复述；AIHOT 优先使用已采集内容，必要时用 AIHOT MCP（备用 `aihot` Skill）补查。
-- **iDaily 全部频道深度消化 + 三层去重原味精选**：从重点频道（开发、人工智能、安全、科技、政务、财经及核心大厂）中**主动挑选 3–5 条主库遗漏的高价值线索**（如框架停更、新协议/云架构变更、OS 底层变更、大厂新开源）反查本地库或一手原文，核实后自然融入对应主栏目展开（拦截旧闻、异常大数字与幻觉）；**全部已收频道**在完整报告「iDaily 今日全频道精选」中开头统一声明一次来源与核验边界，**严格执行“与当日早报跨期去重 + 与主栏目去重 + 频道间去重”，严禁二次压缩报菜名**，每个频道清洗旧闻、水条目、重复项与存疑大数字后保留 2–6 条新增具体事实与数字，频道标题旁附纯双链 `[[02-原始简报/...|原始简报]]`。
+- **Follow Builders 与 AIHOT**：优先通过 `search_articles`（传当期 `edition_id` 与 `source_id: "follow-builders:x"` / `"follow-builders:blogs"` / `"follow-builders:podcasts"`）读取云端已采集的日间新增动态，必要时再运行 `follow-builders` 的 `scripts/prepare-digest.js` 补充播客全文或作兜底，**与当日早报严格去重**，已报道过的旧帖和往期播客不复述；AIHOT 优先使用已采集内容，必要时用 AIHOT MCP（备用 `aihot` Skill）补查。
+- **iDaily 全部频道深度消化 + 三层去重原味精选**：直接从 `get_briefs(triage=true)` 返回的 `triage.promotionCandidates` 中**主动挑选 3–5 条主库遗漏的高价值线索**（如框架停更、新协议/云架构变更、OS 底层变更、大厂新开源）先查本地库再联网反查官方公告、GitHub 仓库或权威媒体一手原文，核实真伪与时间并补齐直达外链后自然融入对应主栏目展开（拦截旧闻、异常大数字与幻觉）；**全部已收频道**基于 `triage.channels`（已剔除早报/主库/频道间重复并附精确 `vaultLink`）在完整报告「iDaily 今日全频道精选」中开头统一声明一次来源与核验边界，**严格执行“与当日早报跨期去重 + 与主栏目去重 + 频道间去重”，严禁二次压缩报菜名**，每个频道清洗水条目与存疑大数字后保留 2–6 条新增具体事实与数字，频道标题旁附纯双链 `[[<vaultLink>|原始简报]]`。
 
 ### 3. 分章节增量撰稿（写入 Obsidian 完整晚报）
 - 依照 [输出模板](../templates/report-output.md) 的晚报分章表，**分批多次调用 `write_edition_section`**（建议按板块调用 7–10 次：`header` → `followups` → `cn_dev_ai` → `cn_open_source` → `cn_forums` → `policy_livelihood` → `finance_world` → `benefits` → `idaily_panorama` → `closing`），把每个板块讲深写透。

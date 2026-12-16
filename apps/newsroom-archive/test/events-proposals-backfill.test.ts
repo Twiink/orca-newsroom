@@ -205,6 +205,26 @@ describe("EventTimelineManager", () => {
     expect(updated.created).toBe(false);
     expect(updated.relativePath).toBe(created.relativePath);
 
+    // 1b. Topic aliases map to proper folders instead of falling back to 全球要闻
+    const policyEv = await mgr.upsertEventProgress({
+      eventId: "ev-tax-policy-demo",
+      title: "消费税改革测试",
+      primaryTopic: "政策",
+      state: "已确认",
+      summary: "调整征收环节。",
+      evidenceUrls: ["https://example.org/tax"]
+    });
+    expect(policyEv.relativePath).toContain("04-事件追踪/政策法规/");
+    const devToolEv = await mgr.upsertEventProgress({
+      eventId: "ev-npm-token-demo",
+      title: "npm 令牌变更",
+      primaryTopic: "开发工具",
+      state: "已确认",
+      summary: "旧令牌失效。",
+      evidenceUrls: ["https://example.org/npm"]
+    });
+    expect(devToolEv.relativePath).toContain("04-事件追踪/软件开发/");
+
     // 2. Auto-archive stale events after 14 days without updates
     const archivedCount = await mgr.archiveStaleEvents(new Date("2026-12-20T00:00:00Z"), 14);
     expect(archivedCount).toBe(1);

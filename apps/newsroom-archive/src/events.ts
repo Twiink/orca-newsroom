@@ -27,20 +27,64 @@ export interface EventProgressInput {
 const TOPIC_TO_DIR: Record<string, string> = {
   人工智能: "人工智能",
   AI: "人工智能",
+  ai: "人工智能",
+  大模型: "人工智能",
+  智能体: "人工智能",
+  Agent: "人工智能",
+  agent: "人工智能",
   开发: "软件开发",
   软件开发: "软件开发",
+  开发工具: "软件开发",
+  工程: "软件开发",
+  基础设施: "软件开发",
+  后端: "软件开发",
+  前端: "软件开发",
+  编程语言: "软件开发",
   开源: "开源项目",
   开源项目: "开源项目",
   科技: "科技商业",
   科技商业: "科技商业",
+  商业: "科技商业",
+  半导体: "科技商业",
+  芯片: "科技商业",
+  硬件: "科技商业",
   安全: "网络安全",
   网络安全: "网络安全",
+  信息安全: "网络安全",
+  安全漏洞: "网络安全",
+  漏洞: "网络安全",
   财经: "全球经济",
   全球经济: "全球经济",
+  经济: "全球经济",
+  金融: "全球经济",
+  宏观: "全球经济",
+  宏观经济: "全球经济",
   政务: "政策法规",
+  政策: "政策法规",
   政策法规: "政策法规",
-  全球要闻: "全球要闻"
+  法规: "政策法规",
+  监管: "政策法规",
+  民生: "政策法规",
+  全球要闻: "全球要闻",
+  国际: "全球要闻",
+  国际局势: "全球要闻",
+  公共事件: "全球要闻"
 };
+
+export function resolveEventTopicDir(primaryTopic: string): string {
+  const cleaned = primaryTopic.trim().replace(/^#?主题\//, "").trim();
+  if (!cleaned) return "全球要闻";
+  const exact = TOPIC_TO_DIR[cleaned] ?? TOPIC_TO_DIR[cleaned.toLowerCase()];
+  if (exact) return exact;
+  if (/安全|漏洞|攻击|勒索/.test(cleaned)) return "网络安全";
+  if (/政策|政务|法规|监管|民生/.test(cleaned)) return "政策法规";
+  if (/人工智能|\bAI\b|大模型|智能体/i.test(cleaned)) return "人工智能";
+  if (/开源/.test(cleaned)) return "开源项目";
+  if (/开发|工程|基础设施|工具|编程/.test(cleaned)) return "软件开发";
+  if (/财经|经济|金融|宏观|市场/.test(cleaned)) return "全球经济";
+  if (/科技|商业|芯片|半导体/.test(cleaned)) return "科技商业";
+  return "全球要闻";
+}
 
 async function atomicWrite(targetPath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
@@ -249,7 +293,7 @@ export class EventTimelineManager {
       await atomicWrite(fullPath, stringifyMarkdownNote(updatedFm, body));
     } else {
       created = true;
-      const dirName = TOPIC_TO_DIR[input.primaryTopic] ?? "全球要闻";
+      const dirName = resolveEventTopicDir(input.primaryTopic);
       const fileName = `${dateYmd} ${sanitizeFilenameSegment(input.title, 80)}.md`;
       relativePath = `04-事件追踪/${dirName}/${fileName}`;
       const fullPath = resolveSafeVaultPath(this.vaultRoot, relativePath);

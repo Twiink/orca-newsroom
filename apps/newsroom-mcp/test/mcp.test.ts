@@ -373,4 +373,202 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
       await server.close();
     }
   });
+
+  it("triages briefs and enforces anti-repeat, community link, and non-placeholder guards in write_edition_section", async () => {
+    const vaultRoot = await makeTempDir("newsroom-mcp-guards-vault-");
+    const dataDir = await makeTempDir("newsroom-mcp-guards-data-");
+
+    await fs.mkdir(path.join(vaultRoot, "01-每日资讯/2026/12"), { recursive: true });
+    await fs.mkdir(path.join(vaultRoot, "02-原始简报/2026/12"), { recursive: true });
+    await fs.mkdir(path.join(vaultRoot, "06-知识收藏"), { recursive: true });
+
+    await fs.writeFile(
+      path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 日报.md"),
+      stringifyMarkdownNote(
+        { kind: "report", edition_id: "2026-12-15-AM" },
+        [
+          "# 全球开发者早报 · 12 月 15 日",
+          "",
+          "## 海外开发者社区风向与深度好文",
+          "",
+          "- [Oxide RFD 0801](https://rfd.shared.oxide.computer/rfd/0801)",
+          "- 国务院公布《生产安全事故隐患排查治理条例》。"
+        ].join("\n")
+      )
+    );
+    await fs.writeFile(
+      path.join(vaultRoot, "06-知识收藏/开源项目发现清单.md"),
+      stringifyMarkdownNote(
+        { kind: "collection" },
+        [
+          "# 开源项目发现清单",
+          "",
+          "| 日期 | 项目 | 语言 / Stars | 定位与亮点 | 来源 |",
+          "| --- | --- | --- | --- | --- |",
+          "| 2026-12-15 | [t8y2/motty](https://github.com/t8y2/motty) | Go · 4.2k | 原生 SSH/SFTP | [[2026-12-15 日报]] |"
+        ].join("\n")
+      )
+    );
+    await fs.writeFile(
+      path.join(vaultRoot, "02-原始简报/2026/12/2026-12-16 0803 iDaily 开发.md"),
+      stringifyMarkdownNote(
+        { kind: "brief", source: "iDaily", channel: "开发", issue_id: "idaily-dev-16" },
+        "# 开发\n\n- **AWS 宣布 Aurora PostgreSQL 与 S3 表的集成**：打通事务库与数据湖。"
+      )
+    );
+
+    const serverClient = new NewsroomServerClient({
+      baseUrl: "https://example.invalid",
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/editions/2026-12-16-AM")) {
+          return Response.json({
+            editionId: "2026-12-16-AM",
+            manifest: {
+              windowStart: "2026-12-15T12:45:00.000Z",
+              windowEnd: "2026-12-16T00:45:00.000Z",
+              briefIssueIds: ["idaily-dev-16"]
+            }
+          });
+        }
+        if (url.pathname.endsWith("/briefs")) {
+          return Response.json({
+            briefs: [
+              {
+                source: "iDaily",
+                channel: "开发",
+                issueId: "idaily-dev-16",
+                revision: 1,
+                title: "开发",
+                publishedAt: null,
+                receivedAt: "2026-12-16T00:03:00.000Z",
+                contentHash: "h-dev-16",
+                rawMarkdown: [
+                  "# 开发",
+                  "",
+                  "- **AWS 宣布 Aurora PostgreSQL 与 S3 表的集成**：打通事务库与数据湖。",
+                  "- **国务院公布《生产安全事故隐患排查治理条例》**：2027 年施行。",
+                  "- **Google 发布 Lyria 4 音乐生成模型**：支持段落控制。"
+                ].join("\n"),
+                tags: [],
+                syncedAt: null
+              }
+            ],
+            count: 1,
+            hasMore: false
+          });
+        }
+        if (url.pathname.endsWith("/editorial")) {
+          return Response.json({
+            total: 1,
+            items: [{ id: "1", sourceId: "miniflux:1", sourceAdapter: "miniflux", title: "Google DeepMind 发布 Lyria 4 音乐生成模型" }]
+          });
+        }
+        return Response.json({ draftRevision: 0 });
+      }
+    });
+
+    const server = createNewsroomMcpServer({ vaultRoot, dataDir, serverClient });
+    const client = new Client({ name: "test-client", version: "0.1.0" });
+    const [left, right] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(right), client.connect(left)]);
+
+    try {
+      // 1. get_briefs with triage=true
+      const triagedRes = await client.callTool({
+        name: "get_briefs",
+        arguments: { edition_id: "2026-12-16-AM", limit: 200, triage: true }
+      });
+      expect(triagedRes.isError).toBeFalsy();
+      const triagedBody = JSON.parse((triagedRes.content as Array<{ text: string }>)[0]!.text);
+      expect(triagedBody.triage.stats).toMatchObject({
+        totalItems: 3,
+        keptItems: 1,
+        skippedPreviousEdition: 1,
+        skippedMainPool: 1
+      });
+      expect(triagedBody.triage.promotionCandidates[0]).toMatchObject({
+        channel: "开发",
+        headline: "AWS 宣布 Aurora PostgreSQL 与 S3 表的集成",
+        vaultLink: "02-原始简报/2026/12/2026-12-16 0803 iDaily 开发"
+      });
+
+      // 2. Reject empty placeholder follow_builders section
+      const emptyBuilder = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-16-AM",
+          section_key: "follow_builders",
+          order: 30,
+          markdown: "## 一线 Builder 动态与播客精选\n\n本期未取得可核验的一线 Builder 新增内容，本节不以旧帖补空。"
+        }
+      });
+      expect(emptyBuilder.isError).toBe(true);
+      expect((emptyBuilder.content as Array<{ text: string }>)[0]!.text).toContain("empty_placeholder_section");
+
+      // 3. Reject overseas_community without HN/community thread link
+      const noCommunityLink = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-16-AM",
+          section_key: "overseas_community",
+          order: 50,
+          markdown: "## 海外社区\n\n社区讨论集中在代码评审。\n\n- [Go 博客](https://go.dev/blog/llm-era)"
+        }
+      });
+      expect(noCommunityLink.isError).toBe(true);
+      expect((noCommunityLink.content as Array<{ text: string }>)[0]!.text).toContain("missing_community_thread_links");
+
+      // 4. Reject 14-day duplicate deep-read URL (Oxide RFD 0801)
+      const dupRead = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-16-AM",
+          section_key: "overseas_community",
+          order: 50,
+          markdown:
+            "## 海外社区\n\n- [HN 讨论](https://news.ycombinator.com/item?id=50906571)\n- [Oxide RFD 0801](https://rfd.shared.oxide.computer/rfd/0801)"
+        }
+      });
+      expect(dupRead.isError).toBe(true);
+      expect((dupRead.content as Array<{ text: string }>)[0]!.text).toContain("duplicate_recent_url");
+
+      // 5. Explicit override_repeat_urls allows intentional revisit
+      const overrideRead = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-16-AM",
+          section_key: "overseas_community",
+          order: 50,
+          markdown:
+            "## 海外社区\n\n- [HN 讨论](https://news.ycombinator.com/item?id=50906571)\n- [Oxide RFD 0801](https://rfd.shared.oxide.computer/rfd/0801)",
+          override_repeat_urls: ["https://rfd.shared.oxide.computer/rfd/0801"]
+        }
+      });
+      expect(overrideRead.isError).toBeFalsy();
+
+      // 6. Reject 30-day duplicate open-source pick (t8y2/motty)
+      const dupOs = await client.callTool({
+        name: "write_edition_section",
+        arguments: {
+          edition_id: "2026-12-16-AM",
+          section_key: "open_source",
+          order: 40,
+          markdown: "## 开源精选\n\n- [t8y2/motty](https://github.com/t8y2/motty)",
+          open_source_picks: [
+            {
+              name: "t8y2/motty",
+              repoUrl: "https://github.com/t8y2/motty",
+              summary: "原生 SSH 工具"
+            }
+          ]
+        }
+      });
+      expect(dupOs.isError).toBe(true);
+      expect((dupOs.content as Array<{ text: string }>)[0]!.text).toContain("duplicate_open_source_pick");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });
