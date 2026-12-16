@@ -12,6 +12,7 @@ import {
   findDriftedSummaryUrls,
   formatChatSummaryWithLinks,
   Handoff,
+  normalizeEventBlockAnchors,
   normalizeEventId,
   normalizeNestedWikilinks,
   normalizeReportTags,
@@ -575,7 +576,14 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     eventUpdates: Array<z.infer<typeof eventUpdateSchema>>;
     completeMarker: true;
   }) => {
-    const normalizedMarkdown = normalizeNestedWikilinks(params.markdown);
+    const normalizedEvents = params.eventUpdates.map((ev) => ({
+      ...ev,
+      eventId: normalizeEventId(ev.eventId)
+    }));
+    const normalizedMarkdown = normalizeEventBlockAnchors(
+      normalizeNestedWikilinks(params.markdown),
+      normalizedEvents.map((ev) => ev.eventId)
+    );
     if (params.chatSummary?.trim()) {
       const drifted = findDriftedSummaryUrls(params.chatSummary, normalizedMarkdown);
       if (drifted.length > 0) {
@@ -586,10 +594,6 @@ export function createNewsroomMcpServer(context: NewsroomMcpContext = {}): McpSe
     const normalizedTags = params.tags?.length
       ? normalizeReportTags(params.tags, parsedEdition.edition)
       : undefined;
-    const normalizedEvents = params.eventUpdates.map((ev) => ({
-      ...ev,
-      eventId: normalizeEventId(ev.eventId)
-    }));
     const hash = sha256Hex(normalizedMarkdown);
     const edition = config || context.serverClient || process.env["NEWSROOM_SERVER_URL"]
       ? await client.getEdition(params.editionId) : undefined;

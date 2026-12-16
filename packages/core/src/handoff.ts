@@ -141,6 +141,28 @@ export function normalizeEventId(raw: string): string {
 }
 
 /**
+ * 将正文中对应 eventUpdates 但漏写 `ev-` 前缀或大小写不一致的块锚点（如 `^g20-miami-summit-2026`）
+ * 统一规范化为 `^ev-<slug>`，确保事件追踪页的反向块链接在 Obsidian 中准确跳转。
+ */
+export function normalizeEventBlockAnchors(markdown: string, eventIds: string[]): string {
+  let out = markdown;
+  const slugs = new Set<string>();
+  for (const rawId of eventIds) {
+    const normalized = normalizeEventId(rawId);
+    const bare = normalized.slice(3);
+    if (bare) slugs.add(bare);
+  }
+  for (const bare of slugs) {
+    const escaped = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(
+      new RegExp(`(^|[ \\t])\\^(?:ev-)?${escaped}(?=[ \\t]*(?:\\r?\\n|$))`, "gim"),
+      `$1^ev-${bare}`
+    );
+  }
+  return out;
+}
+
+/**
  * 规范化报告实体标签，去掉前导 `#` 并去重，始终保留期次基础标签。
  */
 export function normalizeReportTags(tags: string[] | undefined, edition: "morning" | "evening"): string[] {

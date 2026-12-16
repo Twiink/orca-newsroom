@@ -4,6 +4,7 @@ import {
   detectNoteKind,
   formatDateInTimeZone,
   formatEditionId,
+  normalizeEventBlockAnchors,
   normalizeExternalUrl,
   normalizeNfc,
   parseEditionId,
@@ -139,5 +140,22 @@ describe("ranking comparison", () => {
     const am = baseSnapshot({ boardId: "v2ex-share", platform: "v2ex", boardKind });
     const pm = { ...am, editionId: "2026-12-13-PM" } as const;
     expect(compareRankingSnapshots(am, pm)).toMatchObject({ comparable: false, diffs: [] });
+  });
+});
+
+describe("normalizeEventBlockAnchors", () => {
+  it("adds missing ev- prefix and lowercases standalone block anchors without touching wikilinks", () => {
+    const input = [
+      "G20 闭幕。[报道](https://example.org/g20) ^g20-miami-summit-2026",
+      "参考 [[2026-12-15 日报#^g20-miami-summit-2026|旧链]]",
+      "已有标准锚点 ^EV-nemesiis-cve-2026-142748"
+    ].join("\n");
+    const out = normalizeEventBlockAnchors(input, [
+      "ev-g20-miami-summit-2026",
+      "nemesiis-cve-2026-142748"
+    ]);
+    expect(out).toContain("[报道](https://example.org/g20) ^ev-g20-miami-summit-2026");
+    expect(out).toContain("[[2026-12-15 日报#^g20-miami-summit-2026|旧链]]");
+    expect(out).toContain("已有标准锚点 ^ev-nemesiis-cve-2026-142748");
   });
 });
