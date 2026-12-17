@@ -20,6 +20,8 @@ interface Outgoing {
   next: number;
   inFlight?: boolean;
   deliveredAt?: string;
+  createdAt?: string;
+  lastCheckedAt?: string;
 }
 
 export interface DeliveryResult {
@@ -29,6 +31,8 @@ export interface DeliveryResult {
   status: "delivered" | "awaiting_chat" | "partial" | "failed" | "unknown" | "cancelled";
   chat?: string;
   count: number;
+  createdAt?: string;
+  ageMinutes?: number;
 }
 
 export async function reservedEditions(queue: Handoff): Promise<Set<EditionId>> {
@@ -48,7 +52,7 @@ export class DeliveryQueue {
     private readonly vault: VaultArchiver
   ) {}
 
-  async enqueueReports(records: ServerEditionRecord[], backfill: boolean): Promise<EditionId[]> {
+  async enqueueReports(records: ServerEditionRecord[], backfill: boolean, nowMs = Date.now()): Promise<EditionId[]> {
     const missing: EditionId[] = [];
     const editions: Outgoing["editions"] = [];
     let body = "";
@@ -83,29 +87,35 @@ export class DeliveryQueue {
         channel: this.channel.id, editions, mode, next: 0, backfill,
         omitFooter: hasSingleSummary && !backfill,
         markdown: multiSummary ? formatBackfillSummaryMarkdown(records) : (backfill ? "补发 · " + first.id + "\n\n" : "") + singleBody,
-        reference: multiSummary ? "补报 " + key.slice(4, 16) : first.id + " r" + first.revision
+        reference: multiSummary ? "补报 " + key.slice(4, 16) : first.id + " r" + first.revision,
+        createdAt: new Date(nowMs).toISOString()
       };
       await this.queue.write(key, item);
     }
     return [];
   }
 
-  async enqueueBreaking(decision: BreakingDecision): Promise<void> {
+  async enqueueBreaking(decision: BreakingDecision, nowMs = Date.now()): Promise<void> {
     const key = "out-breaking-" + sha256Hex(decision.candidateKey);
     if (await this.queue.read(key)) return;
     const item: Outgoing = {
       channel: this.channel.id, editions: [], mode: "full", next: 0,
-      breaking: decision, markdown: decision.summary, reference: decision.candidateKey
+      breaking: decision, markdown: decision.summary, reference: decision.candidateKey,
+      createdAt: new Date(nowMs).toISOString()
     };
     await this.queue.write(key, item);
   }
 
-  async drain(retryUnknown?: string, confirmSent?: string): Promise<DeliveryResult[]> {
+  async drain(retryUnknown?: string, confirmSent?: string, nowMs = Date.now()): Promise<DeliveryResult[]> {
     const results: DeliveryResult[] = [];
     for (const key of await this.queue.keys("out-")) {
       const item = await this.queue.read<Outgoing>(key);
       if (!item) continue;
-      const result = await this.deliver(key, item, retryUnknown === key, confirmSent === key);
+      if (!item.createdAt) {
+        const meta = await this.queue.stat(key);
+        item.createdAt = new Date(meta?.mtimeMs ?? nowMs).toISOString();
+      }
+      const result = await this.deliver(key, item, retryUnknown === key, confirmSent === key, nowMs);
       results.push(result);
     }
     return results;
@@ -116,10 +126,20 @@ export class DeliveryQueue {
     if (item) await this.queue.write(key, { ...item, chatRequested: true });
   }
 
-  private async deliver(key: string, item: Outgoing, retryUnknown: boolean, confirmSent: boolean): Promise<DeliveryResult> {
+  private async deliver(
+    key: string,
+    item: Outgoing,
+    retryUnknown: boolean,
+    confirmSent: boolean,
+    nowMs = Date.now()
+  ): Promise<DeliveryResult> {
+    const createdMs = item.createdAt ? Date.parse(item.createdAt) : nowMs;
+    const ageMinutes = Number.isFinite(createdMs) ? Math.max(0, Math.floor((nowMs - createdMs) / 60_000)) : 0;
     const result = (status: DeliveryResult["status"], chat?: string): DeliveryResult => ({
       key, reference: item.reference, status, chat, count: item.editions.length,
-      segment: item.inFlight ? item.next + 1 : undefined
+      segment: item.inFlight ? item.next + 1 : undefined,
+      createdAt: item.createdAt,
+      ageMinutes
     });
     if (item.channel !== this.channel.id) return result("unknown");
     const pending = [];
@@ -147,7 +167,7 @@ export class DeliveryQueue {
     if (!item.deliveredAt) {
       if (this.channel.hasAssistantMessage) {
         const text = item.omitFooter ? item.markdown.trim() : chatCopy(item.markdown, item.reference);
-        if (!await this.channel.hasAssistantMessage(text)) {
+        if (!confirmSent && !(await this.channel.hasAssistantMessage(text))) {
           if (retryUnknown) {
             item.backfill = true;
             item.chatRequested = false;

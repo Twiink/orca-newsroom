@@ -24,6 +24,9 @@ export function configuredChannel(config: NewsroomConfig): DeliveryChannel {
         bearerToken: process.env["NEWSROOM_DELIVERY_WEBHOOK_TOKEN"]
       });
     case "orca-chat":
-      return new OrcaChatChannel({ botName: config.channel.orca?.botName ?? config.general.projectName });
+      return new OrcaChatChannel({
+        botName: config.channel.orca?.botName ?? config.general.projectName,
+        runsIn: config.channel.orca?.runsIn
+      });
   }
 }

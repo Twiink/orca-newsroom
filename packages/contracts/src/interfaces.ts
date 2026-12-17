@@ -68,6 +68,7 @@ export interface DeliveryChannel {
   readonly supportsProactiveSegmentation: boolean;
   readonly maxMessageCodeUnits?: number;
   hasAssistantMessage?(markdown: string): Promise<boolean>;
+  getChatState?(): Promise<"working" | "done" | "unknown">;
   healthCheck(): Promise<{ ok: boolean; details: string }>;
   deliver?(params: {
     editionId?: EditionId;

@@ -8,3 +8,4 @@ export * from "./sync.js";
 export * from "./bootstrap.js";
 export * from "./process.js";
 export * from "./channels.js";
+export * from "./alerts.js";

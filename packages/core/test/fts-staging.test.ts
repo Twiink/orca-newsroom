@@ -217,4 +217,51 @@ describe("StagingQueue (protected handoff & idempotency)", () => {
       }
     ]);
   });
+
+  it("handles parallel upsertDraftSection calls without lost updates and prunes stale drafts", async () => {
+    const dataDir = await makeTempDir("newsroom-parallel-sections-");
+    const queue = new StagingQueue(dataDir);
+
+    const keys = [
+      { key: "header", order: 10, md: "# 全球开发者晚报 · 12 月 17 日" },
+      { key: "followups", order: 20, md: "## 早间事件进展\n\n进展正文。" },
+      { key: "cn_dev_ai", order: 30, md: "## 开发与 AI\n\n工程正文。" },
+      { key: "cn_open_source", order: 40, md: "## 国内开源\n\n项目正文。" },
+      { key: "cn_forums", order: 50, md: "## 国内论坛\n\n社区正文。" },
+      { key: "closing", order: 100, md: "## 明日关注\n\n收尾正文。" }
+    ];
+
+    await Promise.all(
+      keys.map((item) =>
+        queue.upsertDraftSection({
+          editionId: "2026-12-17-PM",
+          revision: 1,
+          sectionKey: item.key,
+          order: item.order,
+          markdown: item.md
+        })
+      )
+    );
+
+    const status = await queue.getInProgressDraftStatus("2026-12-17-PM", 1);
+    expect(status?.sectionCount).toBe(6);
+    expect(status?.sections.map((s) => s.sectionKey)).toEqual([
+      "header",
+      "followups",
+      "cn_dev_ai",
+      "cn_open_source",
+      "cn_forums",
+      "closing"
+    ]);
+
+    // 写入一个陈旧遗留单文件草稿并把 mtime 拨回 72 小时前
+    const staleFile = path.join(dataDir, "staging", "in-progress", "2026-12-14-AM-r2.json");
+    await fs.writeFile(staleFile, JSON.stringify({ editionId: "2026-12-14-AM", revision: 2, sections: {} }));
+    const oldTime = new Date(Date.now() - 72 * 3600_000);
+    await fs.utimes(staleFile, oldTime, oldTime);
+
+    const pruned = await queue.pruneStaleInProgressDrafts(48 * 3600_000);
+    expect(pruned).toContain("2026-12-14-AM-r2.json");
+    expect(await queue.getInProgressDraftStatus("2026-12-17-PM", 1)).not.toBeNull();
+  });
 });

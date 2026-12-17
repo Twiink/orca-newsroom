@@ -9,7 +9,13 @@ import { OrcaChatChannel } from "@orca-newsroom/adapter-channels";
 import { buildServer } from "../../newsroom-server/src/app.js";
 import { InMemoryLedgerStore } from "../../newsroom-server/src/store/memory.js";
 import {
-  listBackfill, loadNewsroomConfig, processPending, syncWorkspace, VaultArchiver
+  listBackfill,
+  loadNewsroomConfig,
+  processPending,
+  readRecentErrors,
+  recordCommandFailure,
+  syncWorkspace,
+  VaultArchiver
 } from "../src/index.js";
 
 const AM = "2026-12-14-AM";
@@ -313,5 +319,168 @@ describe("Archive and acknowledged delivery", () => {
     await expect(processOnce()).rejects.toThrow("租约");
     expect(sent).toEqual([]);
     expect((await client.getEdition(AM)).archiveStatus).toBe("pending");
+  });
+
+  it("allows manual --confirm-sent reconciliation for orca-chat items that scrolled past history", async () => {
+    channel = {
+      id: "orca-chat",
+      supportsProactiveSegmentation: false,
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      hasAssistantMessage: async () => false
+    };
+    await stage(AM, "早报内容");
+    const first = await processOnce();
+    expect(first.deliveries[0]?.status).toBe("awaiting_chat");
+    const key = first.deliveries[0]!.key;
+
+    const confirmed = await processPending({ config, channel, client, confirmSent: key, skipGitSync: true });
+    expect(confirmed.appliedCount).toBe(1);
+    expect((await client.getEdition(AM)).deliveryStatus).toBe("delivered");
+  });
+
+  it("alerts on missed editions and stuck deliveries with cooldown deduplication and out-of-band webhook", async () => {
+    await freeze(PM);
+    let chatState: "working" | "done" = "working";
+    const webhookBodies: unknown[] = [];
+    const desktopCalls: string[][] = [];
+
+    channel = {
+      id: "orca-chat",
+      supportsProactiveSegmentation: false,
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      hasAssistantMessage: async () => false,
+      getChatState: async () => chatState
+    };
+
+    const alertBase = {
+      webhookUrl: "https://hooks.example.invalid/alert",
+      fetchImpl: async (_url: unknown, init?: RequestInit) => {
+        webhookBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return Response.json({ ok: true });
+      },
+      enableDesktopNotify: true,
+      execFileImpl: async (_file: string, args: string[]) => {
+        desktopCalls.push(args);
+        return { stdout: "", stderr: "" };
+      },
+      publishSlaMinutes: 15,
+      workingGraceMinutes: 15,
+      stuckDeliveryMinutes: 10,
+      cooldownMinutes: 120
+    };
+
+    // 21:20 (已超 21:00+15m) 但会话仍在 working 且未满 30m 宽限期 -> 暂不误报
+    const tWorking = new Date("2026-12-14T21:20:00+08:00");
+    const whileWorking = await processPending({
+      config,
+      channel,
+      client,
+      precheck: true,
+      skipGitSync: true,
+      alertOptions: { ...alertBase, nowImpl: () => tWorking }
+    });
+    expect(whileWorking.alerts).toEqual([]);
+    expect(whileWorking.count).toBe(0);
+
+    // 21:20 且会话已经 done（如被用户插话打断后中止）-> 立刻触发 missed_edition 告警 + 带外通知
+    chatState = "done";
+    const onMissed = await processPending({
+      config,
+      channel,
+      client,
+      precheck: true,
+      skipGitSync: true,
+      alertOptions: { ...alertBase, nowImpl: () => tWorking }
+    });
+    expect(onMissed.alerts).toHaveLength(1);
+    expect(onMissed.alerts[0]?.kind).toBe("missed_edition");
+    expect(onMissed.alerts[0]?.editionId).toBe(PM);
+    expect(onMissed.count).toBe(1);
+    expect(webhookBodies).toHaveLength(1);
+    expect(desktopCalls).toHaveLength(1);
+
+    // 2 分钟后再检 -> 处于冷却期内不重复刷屏（恢复零闲耗）
+    const tCooldown = new Date("2026-12-14T21:22:00+08:00");
+    const inCooldown = await processPending({
+      config,
+      channel,
+      client,
+      precheck: true,
+      skipGitSync: true,
+      alertOptions: { ...alertBase, nowImpl: () => tCooldown }
+    });
+    expect(inCooldown.alerts).toEqual([]);
+    expect(inCooldown.count).toBe(0);
+
+    // 定稿归档并入队投递，12 分钟后仍 awaiting_chat -> 触发 stuck_delivery 告警，且 missed_edition 已自动消警
+    await stage(PM, "晚报补发内容");
+    const tEnqueued = new Date("2026-12-14T21:23:00+08:00");
+    await processPending({
+      config,
+      channel,
+      client,
+      precheck: true,
+      skipGitSync: true,
+      alertOptions: { ...alertBase, nowImpl: () => tEnqueued }
+    });
+    const tStuck = new Date("2026-12-14T21:40:00+08:00");
+    const onStuck = await processPending({
+      config,
+      channel,
+      client,
+      precheck: true,
+      skipGitSync: true,
+      alertOptions: { ...alertBase, nowImpl: () => tStuck }
+    });
+    expect(onStuck.alerts.some((a) => a.kind === "stuck_delivery")).toBe(true);
+    expect(onStuck.alerts.some((a) => a.kind === "missed_edition")).toBe(false);
+    expect(onStuck.count).toBeGreaterThanOrEqual(1);
+  });
+
+  it("logs command failures, notifies immediately on check-primary failure, and drains pending alerts on recovery", async () => {
+    const webhookCalls: number[] = [];
+    const outOfBand = {
+      webhookUrl: "https://hooks.example.invalid/alert",
+      fetchImpl: async () => {
+        webhookCalls.push(1);
+        return Response.json({ ok: true });
+      },
+      enableDesktopNotify: false
+    };
+
+    // check-breaking 前两次瞬时失败不立刻弹窗，第 3 次连续失败才告警
+    const f1 = await recordCommandFailure(config.client.dataDir, "check-breaking", new Error("fetch failed"), outOfBand);
+    const f2 = await recordCommandFailure(config.client.dataDir, "check-breaking", new Error("fetch failed"), outOfBand);
+    const f3 = await recordCommandFailure(config.client.dataDir, "check-breaking", new Error("fetch failed"), outOfBand);
+    expect(f1.alerted).toBe(false);
+    expect(f2.alerted).toBe(false);
+    expect(f3.alerted).toBe(true);
+
+    // check-primary 失败（会导致整期早晚报跳过）第 1 次就立即告警
+    const p1 = await recordCommandFailure(
+      config.client.dataDir,
+      "check-primary",
+      new Error("GET https://secret.example/api failed with token=abc123"),
+      outOfBand
+    );
+    expect(p1.alerted).toBe(true);
+    expect(webhookCalls).toHaveLength(2);
+
+    const recentErrors = await readRecentErrors(config.client.dataDir, 10);
+    expect(recentErrors.length).toBeGreaterThanOrEqual(4);
+    expect(recentErrors[0]?.message).not.toContain("secret.example");
+    expect(recentErrors[0]?.message).not.toContain("abc123");
+
+    // 恢复后执行一次 processPending，积压的离线告警应随 work.alerts 投递给 Bot
+    const recovered = await processPending({
+      config,
+      channel,
+      client,
+      precheck: true,
+      skipGitSync: true,
+      alertOptions: { disableOutOfBand: true }
+    });
+    expect(recovered.alerts.some((a) => a.id === "precheck_failed:check-primary")).toBe(true);
+    expect(recovered.count).toBeGreaterThanOrEqual(1);
   });
 });

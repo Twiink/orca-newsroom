@@ -2,7 +2,14 @@
 import path from "node:path";
 import { NewsroomServerClient } from "@orca-newsroom/client-sdk";
 import type { EditionId } from "@orca-newsroom/contracts";
-import { StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
+import { Handoff, StagingQueue, VaultFtsIndex } from "@orca-newsroom/core";
+import {
+  clearCommandFailures,
+  readAlertState,
+  readRecentErrors,
+  recordCommandFailure,
+  sanitizeAlertText
+} from "./alerts.js";
 import { listBackfill, processPending, withArchiveLock } from "./process.js";
 import { configuredChannel } from "./channels.js";
 import { buildOrcaBootstrapPlan, runOrcaBootstrap, shellQuote } from "./bootstrap.js";
@@ -18,6 +25,7 @@ Usage:
 
 Commands:
   doctor                          检查本机运行环境、配置、Server、Orca CLI 与 Vault 同步状态
+  status                          查看近期期次状态、在途投递、暂存队列、告警状态与近期故障日志
   init [--vault <dir>] [--claim] [--restore]  初始化本机，可从 S3 恢复并接管租约
   sync [--edition <id>] [--local] [--verify]
                                   同步原件、归档定稿与事件、重建 FTS 并按配置执行 Git 或 S3 同步
@@ -70,6 +78,91 @@ async function main(argv: string[]): Promise<number> {
     return checks.every((c) => c.ok) ? 0 : 1;
   }
 
+  if (cmd === "status") {
+    const config = await loadNewsroomConfig(configPath);
+    const handoff = new Handoff(config.client.dataDir);
+    const staging = new StagingQueue(config.client.dataDir);
+    const outKeys = await handoff.keys("out-");
+    const nowMs = Date.now();
+    const outbox = await Promise.all(
+      outKeys.map(async (key) => {
+        const item = await handoff.read<{
+          reference?: string;
+          channel?: string;
+          mode?: string;
+          createdAt?: string;
+          deliveredAt?: string;
+          inFlight?: boolean;
+          editions?: Array<{ id: EditionId }>;
+        }>(key);
+        const stat = await handoff.stat(key);
+        const createdMs = item?.createdAt ? Date.parse(item.createdAt) : (stat?.mtimeMs ?? nowMs);
+        const ageMinutes = Number.isFinite(createdMs) ? Math.max(0, Math.floor((nowMs - createdMs) / 60_000)) : 0;
+        return {
+          key,
+          reference: item?.reference ?? key,
+          channel: item?.channel ?? "unknown",
+          mode: item?.mode ?? "unknown",
+          inFlight: Boolean(item?.inFlight),
+          deliveredAt: item?.deliveredAt ?? null,
+          createdAt: item?.createdAt ?? new Date(createdMs).toISOString(),
+          ageMinutes
+        };
+      })
+    );
+    const stagedDrafts = (await staging.listStagedDrafts()).map((s) => ({
+      stagedId: s.stagedId,
+      editionId: s.draft.editionId,
+      revision: s.draft.revision,
+      stagedAt: s.stagedAt
+    }));
+    const alertState = await readAlertState(config.client.dataDir);
+    const recentErrors = await readRecentErrors(config.client.dataDir, 10);
+    let recentEditions: unknown[] = [];
+    let pendingBreakingCount: number | null = null;
+    let serverError: string | null = null;
+    try {
+      const client = new NewsroomServerClient({
+        baseUrl: config.server.baseUrl,
+        token: process.env[config.server.readTokenEnv]
+      });
+      const [{ editions }, breaking] = await Promise.all([
+        client.listEditions(6),
+        client.listPendingBreakingCandidates(20)
+      ]);
+      recentEditions = editions.map((e) => ({
+        editionId: e.editionId,
+        archiveStatus: e.archiveStatus,
+        deliveryStatus: e.deliveryStatus,
+        deliveryMode: e.deliveryMode,
+        draftRevision: e.draftRevision,
+        finalizedAt: e.finalizedAt,
+        publishedAt: e.publishedAt,
+        missingSourceCount: e.manifest.missingSources.length
+      }));
+      pendingBreakingCount = breaking.count;
+    } catch (err) {
+      serverError = sanitizeAlertText(err instanceof Error ? err.message : String(err));
+    }
+    process.stdout.write(
+      JSON.stringify(
+        {
+          checkedAt: new Date(nowMs).toISOString(),
+          serverError,
+          recentEditions,
+          pendingBreakingCount,
+          outbox,
+          stagedDrafts,
+          alertState,
+          recentErrors
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return serverError || outbox.some((o) => o.ageMinutes >= 10) || Object.keys(alertState.sent).length > 0 ? 2 : 0;
+  }
+
   if (cmd === "init") {
     const res = await initWorkspace({
       configPath,
@@ -100,6 +193,10 @@ async function main(argv: string[]): Promise<number> {
       const channel = configuredChannel(config);
       verifiedProposals = await executor.verifyAndExecutePending(channel);
     }
+    if (verifiedProposals) {
+      await clearCommandFailures(config.client.dataDir, "verify-proposals");
+    }
+    await clearCommandFailures(config.client.dataDir, "sync");
     process.stdout.write(
       JSON.stringify(
         verifiedProposals ? { ...summary, verifiedProposals } : summary,
@@ -152,6 +249,7 @@ async function main(argv: string[]): Promise<number> {
       }
       return list;
     });
+    await clearCommandFailures(config.client.dataDir, "verify-proposals");
     process.stdout.write(JSON.stringify({ count: results.length, results }, null, 2) + "\n");
     return 0;
   }
@@ -209,6 +307,7 @@ async function main(argv: string[]): Promise<number> {
       baseUrl: config.server.baseUrl, token: process.env[config.server.syncTokenEnv]
     });
     await verifyPrimary(config, client);
+    await clearCommandFailures(config.client.dataDir, "check-primary");
     return 0;
   }
 
@@ -236,12 +335,26 @@ async function main(argv: string[]): Promise<number> {
   return 1;
 }
 
+const ALERTABLE_COMMANDS = new Set(["check-primary", "check-breaking", "sync", "verify-proposals", "process"]);
+
 main(process.argv.slice(2))
   .then((code) => {
     process.exitCode = code;
   })
-  .catch((err) => {
-    const message = err instanceof Error ? err.message.split("\n")[0]! : "执行失败";
-    console.error("newsroom CLI error:", message.replace(/\b(?:https?|s3|postgres(?:ql)?):\/\/\S+/gi, "[已隐藏地址]"));
+  .catch(async (err) => {
+    const argv = process.argv.slice(2);
+    const cmd = argv[0] ?? "help";
+    const rest = argv.slice(1);
+    const message = sanitizeAlertText(err instanceof Error ? err.message.split("\n")[0]! : "执行失败");
+    console.error("newsroom CLI error:", message);
+    if (ALERTABLE_COMMANDS.has(cmd)) {
+      try {
+        const configPath = resolveDefaultConfigPath(getFlagValue(rest, "--config"));
+        const config = await loadNewsroomConfig(configPath);
+        await recordCommandFailure(config.client.dataDir, cmd, err);
+      } catch {
+        // Ignore secondary alert failure if config is unreadable
+      }
+    }
     process.exitCode = 1;
   });

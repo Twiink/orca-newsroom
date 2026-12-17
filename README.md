@@ -96,7 +96,7 @@ pnpm newsroom backfill
 
 | 配置 | 运行条件 |
 |---|---|
-| `channel.adapter = "orca-chat"` | 指定 `channel.orca.bot_name` 和 `runs_in = "chat"`，预检进程能回读该 Bot 的 Home Chat |
+| `channel.adapter = "orca-chat"` | 指定 `channel.orca.bot_name` 和 `runs_in = "new"`（推荐，独立会话出刊并经 `--results-to chat` 回传 Home Chat）或 `"chat"`，预检进程能回读该 Bot 的 Home Chat 与自动化运行记录 |
 | `telegram` | `NEWSROOM_TELEGRAM_BOT_TOKEN`、`NEWSROOM_TELEGRAM_CHAT_ID`，按纯文本分段 |
 | `feishu` | `NEWSROOM_FEISHU_WEBHOOK_URL`，核对飞书响应码 |
 | `webhook` | `NEWSROOM_DELIVERY_WEBHOOK_URL`，可选 `NEWSROOM_DELIVERY_WEBHOOK_TOKEN`。接收端返回 HTTP 2xx 确认，JSON 中 `ok` 或 `success` 为 false 表示拒收 |

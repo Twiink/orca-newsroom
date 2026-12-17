@@ -94,10 +94,32 @@ export class VaultFtsIndex {
 
   constructor(sqlitePath: string) {
     this.db = new DatabaseSync(sqlitePath);
+    this.configurePragmas();
     this.initSchema();
   }
 
+  private configurePragmas(): void {
+    try {
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+    } catch {
+      // Ignore if unsupported
+    }
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+      // Ignore for :memory: or read-only environments
+    }
+  }
+
   private initSchema(): void {
+    const existing = this.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('notes', 'notes_fts')"
+      )
+      .all() as Array<{ name?: string }>;
+    if (existing.length >= 2) {
+      return;
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS notes (
         relative_path TEXT PRIMARY KEY,
@@ -129,7 +151,7 @@ export class VaultFtsIndex {
     const resolvedRoot = path.resolve(normalizeNfc(vaultRoot));
     const files = await walkMarkdownFiles(resolvedRoot);
 
-    this.db.exec("BEGIN");
+    this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.exec("DELETE FROM notes; DELETE FROM notes_fts;");
       const insertNote = this.db.prepare(`

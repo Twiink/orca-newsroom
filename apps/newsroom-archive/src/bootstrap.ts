@@ -15,10 +15,11 @@ export interface OrcaBootstrapCommand {
 }
 
 /**
- * 基于 Orca 1.4.309 实测边界生成声明式跨设备引导计划：
+ * 生成声明式跨设备 Orca Bot 引导计划：
  * 1. `orca bot tools add` 绑定 newsroom-mcp
- * 2. 早报 / 晚报使用 `--runs-in chat` 直出 Home Chat 绕开 8,000 字符便笺截断
- * 3. 快讯预检运行 check-breaking --process，归档并核对回执后按需唤醒模型
+ * 2. 早报 / 晚报默认支持 `--runs-in new --results-to chat`（每次全新独立会话，避免日常聊天打断出刊，摘要自动回传 Home Chat）
+ *    或 `--runs-in chat`（直出 Home Chat）
+ * 3. 快讯预检运行 check-breaking --process，归档、核对回执与健康看门狗后按需唤醒模型
  */
 export function buildOrcaBootstrapPlan(
   config: NewsroomConfig,
@@ -32,10 +33,7 @@ export function buildOrcaBootstrapPlan(
   const orca = options.orcaCommand ?? process.env["ORCA_CLI_COMMAND"] ?? "orca";
   const botName = config.channel.orca?.botName ?? config.general.projectName;
   const tz = config.general.timezone;
-  const runsIn = config.channel.orca?.runsIn ?? "chat";
-  if (config.channel.adapter === "orca-chat" && runsIn !== "chat") {
-    throw new Error("Orca Home Chat 回执要求 channel.orca.runs_in = chat");
-  }
+  const runsIn = config.channel.orca?.runsIn ?? "new";
   const newsroomBin = options.newsroomCliCommand ?? "newsroom";
   const configFlag = options.configPath ? ` --config ${shellQuote(options.configPath)}` : "";
 
@@ -57,6 +55,8 @@ export function buildOrcaBootstrapPlan(
         `${config.general.projectName} · 早报`,
         "--runs-in",
         runsIn,
+        "--results-to",
+        "chat",
         "--trigger",
         "daily",
         "--time",
@@ -82,6 +82,8 @@ export function buildOrcaBootstrapPlan(
         `${config.general.projectName} · 晚报`,
         "--runs-in",
         runsIn,
+        "--results-to",
+        "chat",
         "--trigger",
         "daily",
         "--time",
@@ -107,6 +109,8 @@ export function buildOrcaBootstrapPlan(
         `${config.general.projectName} · 重大快讯`,
         "--runs-in",
         runsIn,
+        "--results-to",
+        "chat",
         "--trigger",
         config.schedule.breakingCheckCron,
         "--precheck",
@@ -116,7 +120,7 @@ export function buildOrcaBootstrapPlan(
         "--timezone",
         tz,
         "--prompt",
-        "调用 get_pending_work。按 newsroom Skill 的 breaking-news.md 逐条核实 candidates，调用 stage_breaking_decision 提交 publish 或 dismiss，逐条原样输出非空 chatCopy。按原截稿时间补编 missing 中的期次并调用 stage_edition_draft，补编时等待归档。将 chat 中每条补报独立原样输出（含末行）。",
+        "调用 get_pending_work。先将返回的 alerts（如有）逐条整理为简洁无 emoji 的异常通知输出到 Home Chat（写明异常对象、原因与建议操作）。再按 newsroom Skill 的 breaking-news.md 逐条核实 candidates，调用 stage_breaking_decision 提交 publish 或 dismiss，逐条原样输出非空 chatCopy。按原截稿时间补编 missing 中的期次并调用 stage_edition_draft，补编时等待归档。将 chat 中每条补报独立原样输出（含末行）。",
         "--json"
       ]
     }

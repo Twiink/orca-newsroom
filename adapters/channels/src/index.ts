@@ -16,6 +16,7 @@ export type ExecFileLike = (
 
 export interface OrcaChatChannelOptions {
   botName: string;
+  runsIn?: "chat" | "new";
   orcaCommand?: string;
   execFileImpl?: ExecFileLike;
 }
@@ -38,6 +39,39 @@ interface AgentReadJson {
   ok?: boolean;
   result?: {
     entries?: Array<{ kind?: string; role?: string; text?: string }>;
+    state?: string;
+  };
+}
+
+interface BotListJson {
+  ok?: boolean;
+  result?: {
+    bots?: Array<{ id: string; name: string }>;
+  };
+}
+
+interface AutomationsListJson {
+  ok?: boolean;
+  result?: {
+    automations?: Array<{
+      id: string;
+      name?: string;
+      bot?: { botId?: string; runsIn?: string; resultsTo?: string };
+    }>;
+  };
+}
+
+interface AutomationRunsJson {
+  ok?: boolean;
+  result?: {
+    runs?: Array<{
+      id?: string;
+      status?: string;
+      outputSnapshot?: {
+        content?: string;
+        truncated?: boolean;
+      } | null;
+    }>;
   };
 }
 
@@ -45,22 +79,107 @@ function normalizeForMatch(text: string): string {
   return text.normalize("NFC").toLowerCase().replace(/\s+/g, "");
 }
 
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+/**
+ * 容忍模型复述长文时偶发的标点全半角/顿号逗号分号/空白微调，同时严格保留实体与数字。
+ */
+function normalizeAssistantPunctuation(text: string): string {
+  return normalizeLineEndings(text)
+    .normalize("NFC")
+    .replace(/[，,；;、]/g, ",")
+    .replace(/[：:]/g, ":")
+    .replace(/[（(]/g, "(")
+    .replace(/[）)]/g, ")")
+    .replace(/[“”「」『』"]/g, '"')
+    .replace(/[‘’']/g, "'")
+    .replace(/[—–]+/g, "-")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{2,}/g, "\n")
+    .trim();
+}
+
+function bigramDiceSimilarity(a: string, b: string): number {
+  const s1 = a.replace(/\s+/g, "");
+  const s2 = b.replace(/\s+/g, "");
+  if (!s1 || !s2) return 0;
+  if (s1 === s2) return 1;
+  if (s1.length < 2 || s2.length < 2) return 0;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < s1.length - 1; i++) {
+    const bg = s1.slice(i, i + 2);
+    counts.set(bg, (counts.get(bg) ?? 0) + 1);
+  }
+  let intersection = 0;
+  for (let i = 0; i < s2.length - 1; i++) {
+    const bg = s2.slice(i, i + 2);
+    const left = counts.get(bg) ?? 0;
+    if (left > 0) {
+      intersection += 1;
+      counts.set(bg, left - 1);
+    }
+  }
+  return (2 * intersection) / (s1.length - 1 + (s2.length - 1));
+}
+
+export function isMatchingAssistantReply(actualRaw: string, expectedRaw: string): boolean {
+  const actual = normalizeLineEndings(actualRaw);
+  const expected = normalizeLineEndings(expectedRaw);
+  if (!actual || !expected) return false;
+  if (actual === expected) return true;
+
+  // 若预期文本带有机器尾注 `知讯 · <ref>`，实际回复必须完整保留该尾注以防截断或错配期次。
+  const footerMatch = expected.match(/(?:^|\n)(知讯\s*·\s*[^\n]+)$/);
+  if (footerMatch?.[1]) {
+    const footer = footerMatch[1].trim();
+    if (!actual.includes(footer)) return false;
+  }
+
+  // 若预期摘要带有 `obsidian://open?...` 尾链，实际回复必须完整包含该链接（同时证明期次匹配且未截断）。
+  const obsidianMatch = expected.match(/obsidian:\/\/open\?[^\s)]+/);
+  if (obsidianMatch?.[0] && !actual.includes(obsidianMatch[0])) {
+    return false;
+  }
+
+  const normActual = normalizeAssistantPunctuation(actual);
+  const normExpected = normalizeAssistantPunctuation(expected);
+  if (normActual === normExpected) return true;
+
+  // 短消息不走模糊相似度匹配，防止把极短文本误认成完整送达。
+  if (normExpected.length < 120) return false;
+
+  const minLen = Math.min(normActual.length, normExpected.length);
+  const maxLen = Math.max(normActual.length, normExpected.length);
+  if (maxLen === 0 || minLen / maxLen < 0.88) return false;
+
+  const firstExpectedLine = normExpected.split("\n")[0]?.trim() ?? "";
+  if (firstExpectedLine.startsWith("# ") && !normActual.includes(firstExpectedLine)) {
+    return false;
+  }
+
+  return bigramDiceSimilarity(normActual, normExpected) >= 0.9;
+}
+
 /**
  * Orca Home Chat 通道适配器（默认交互通道实现）。
- * 基于 Orca 1.4.309 运行规范：
- * - 自动化使用 `--runs-in chat` 直出 Home Chat，保持完整正文与上下文连续性；
- * - 本人指令核验经 `orca bot chats` + `orca agent read` 只读核对最近真实 `role: "user"` 原始消息，
- *   阻断文章正文或工具输出伪造的个人写入指令。
+ * - 支持 `runs_in = "new"`（独立会话出刊并通过 `--results-to chat` 回传 Home Chat，防日常聊天打断）
+ *   与 `runs_in = "chat"`（直出 Home Chat）两种模式；
+ * - 助手回执核验先核对 Home Chat 助手消息，未命中时再核对该 Bot 下 `resultsTo = "chat"` 的已完成自动化输出快照；
+ * - 本人指令核验严格限定仅从 Home Chat 读取真实 `role: "user"` 原始消息，阻断文章正文或工具输出伪造指令。
  */
 export class OrcaChatChannel implements DeliveryChannel {
   readonly id = "orca-chat";
   readonly supportsProactiveSegmentation = false;
   private readonly botName: string;
+  private readonly runsIn: "chat" | "new";
   private readonly orcaCommand: string;
   private readonly execFileImpl: ExecFileLike;
 
   constructor(options: OrcaChatChannelOptions) {
     this.botName = options.botName;
+    this.runsIn = options.runsIn ?? "chat";
     this.orcaCommand = options.orcaCommand ?? process.env["ORCA_CLI_COMMAND"] ?? "orca";
     this.execFileImpl = options.execFileImpl ?? execFileAsync;
   }
@@ -70,7 +189,7 @@ export class OrcaChatChannel implements DeliveryChannel {
       const { stdout } = await this.execFileImpl(this.orcaCommand, ["--version"], { timeout: 5000 });
       return {
         ok: true,
-        details: `Orca CLI reachable (${stdout.trim()}), target bot=${this.botName}`
+        details: `Orca CLI reachable (${stdout.trim()}), target bot=${this.botName} (runs_in=${this.runsIn})`
       };
     } catch (error) {
       return {
@@ -80,7 +199,80 @@ export class OrcaChatChannel implements DeliveryChannel {
     }
   }
 
-  private async readHomeChat(maxMessages: number) {
+  private async listBotAutomations(resultsToFilter?: string): Promise<Array<{ id: string }>> {
+    try {
+      const [botsOut, autosOut] = await Promise.all([
+        this.execFileImpl(this.orcaCommand, ["bot", "list", "--json"], { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }),
+        this.execFileImpl(this.orcaCommand, ["automations", "list", "--json"], {
+          timeout: 10000,
+          maxBuffer: 8 * 1024 * 1024
+        })
+      ]);
+      const botsJson = JSON.parse(botsOut.stdout) as BotListJson;
+      const targetBot = (botsJson.result?.bots ?? []).find((b) => b.name === this.botName);
+      if (!targetBot?.id) return [];
+
+      const autosJson = JSON.parse(autosOut.stdout) as AutomationsListJson;
+      return (autosJson.result?.automations ?? [])
+        .filter(
+          (a) =>
+            a.bot?.botId === targetBot.id &&
+            (!resultsToFilter || a.bot?.resultsTo === resultsToFilter)
+        )
+        .map((a) => ({ id: a.id }));
+    } catch {
+      return [];
+    }
+  }
+
+  private async hasMatchingAutomationOutput(expected: string): Promise<boolean> {
+    const automations = await this.listBotAutomations("chat");
+    for (const auto of automations) {
+      try {
+        const runsOut = await this.execFileImpl(
+          this.orcaCommand,
+          ["automations", "runs", "--id", auto.id, "--json"],
+          { timeout: 10000, maxBuffer: 8 * 1024 * 1024 }
+        );
+        const runsJson = JSON.parse(runsOut.stdout) as AutomationRunsJson;
+        const completed = (runsJson.result?.runs ?? [])
+          .filter((r) => r.status === "completed" && r.outputSnapshot && !r.outputSnapshot.truncated)
+          .slice(0, 5);
+        for (const run of completed) {
+          const content = run.outputSnapshot?.content;
+          if (typeof content === "string" && isMatchingAssistantReply(content, expected)) {
+            return true;
+          }
+        }
+      } catch {
+        // Ignore single automation lookup error and continue checking remaining ones
+      }
+    }
+    return false;
+  }
+
+  private async hasRunningBotAutomation(): Promise<boolean> {
+    const automations = await this.listBotAutomations();
+    for (const auto of automations) {
+      try {
+        const runsOut = await this.execFileImpl(
+          this.orcaCommand,
+          ["automations", "runs", "--id", auto.id, "--json"],
+          { timeout: 10000, maxBuffer: 8 * 1024 * 1024 }
+        );
+        const runsJson = JSON.parse(runsOut.stdout) as AutomationRunsJson;
+        const latest = (runsJson.result?.runs ?? []).slice(0, 5);
+        if (latest.some((r) => r.status === "running" || r.status === "queued" || r.status === "starting")) {
+          return true;
+        }
+      } catch {
+        // Best-effort check
+      }
+    }
+    return false;
+  }
+
+  private async readHomeChatResult(maxMessages: number) {
     const chatsOut = await this.execFileImpl(
       this.orcaCommand,
       ["bot", "chats", "--bot", this.botName, "--json"],
@@ -92,7 +284,7 @@ export class OrcaChatChannel implements DeliveryChannel {
     if (!homeChat) {
       throw new Error("No open Home Chat for this bot");
     }
-    const limit = Math.min(Math.max(maxMessages, 3), 100);
+    const limit = Math.min(Math.max(maxMessages, 1), 100);
     const readOut = await this.execFileImpl(
       this.orcaCommand,
       ["agent", "read", `orca_session_id:${homeChat.id}`, "--limit", String(limit), "--json"],
@@ -100,16 +292,40 @@ export class OrcaChatChannel implements DeliveryChannel {
     );
     const readJson = JSON.parse(readOut.stdout) as AgentReadJson;
     if (!readJson.result?.entries) throw new Error("Missing Orca conversation");
-    return readJson.result.entries;
+    return readJson.result;
+  }
+
+  private async readHomeChat(maxMessages: number) {
+    const res = await this.readHomeChatResult(Math.max(maxMessages, 3));
+    return res.entries ?? [];
+  }
+
+  async getChatState(): Promise<"working" | "done" | "unknown"> {
+    try {
+      const res = await this.readHomeChatResult(1);
+      if (res.state === "working") return "working";
+      if (await this.hasRunningBotAutomation()) return "working";
+      if (res.state === "done") return "done";
+      return "unknown";
+    } catch {
+      if (await this.hasRunningBotAutomation()) return "working";
+      return "unknown";
+    }
   }
 
   async hasAssistantMessage(markdown: string): Promise<boolean> {
-    const normalize = (s: string) => s.replace(/\r\n/g, "\n").trim();
-    const expected = normalize(markdown);
+    const expected = normalizeLineEndings(markdown);
     if (!expected) return false;
     const entries = await this.readHomeChat(100);
-    return entries.some((entry) => entry.kind === "message" && entry.role === "assistant" &&
-      typeof entry.text === "string" && normalize(entry.text) === expected);
+    const matchedInHome = entries.some(
+      (entry) =>
+        entry.kind === "message" &&
+        entry.role === "assistant" &&
+        typeof entry.text === "string" &&
+        isMatchingAssistantReply(entry.text, expected)
+    );
+    if (matchedInHome) return true;
+    return await this.hasMatchingAutomationOutput(expected);
   }
 
   async verifyLatestUserMessage(params: {

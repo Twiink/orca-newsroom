@@ -56,8 +56,8 @@ adapter = "orca-chat"
 [channel.orca]
 bot_name = "知讯"
 agent = "codex"
-# orca-chat 依赖 Home Chat 回读，保持 chat
-runs_in = "chat"
+# 推荐 new：每次在独立会话出刊并通过 --results-to chat 回传摘要到 Home Chat，避免日常聊天打断出刊；也可设为 chat 直出 Home Chat
+runs_in = "new"
 
 [sources]
 # 所有第三方信源均为可插拔开关，按免费可用性自行启用

@@ -2,8 +2,9 @@
 
 ## 处理待办
 
-`newsroom check-breaking --process` 先归档定稿并核对回执。有待核实候选、缺稿或待输出补报时才唤醒 Bot。先调用 `get_pending_work`，按返回的三组任务处理。
+`newsroom check-breaking --process` 先归档定稿、核对回执并执行健康看门狗。有系统异常告警、待核实候选、缺稿或待输出补报时才唤醒 Bot。先调用 `get_pending_work`，按返回的四组任务处理。
 
+- `alerts`（系统健康告警，如早晚报逾期未定稿、投递回执卡死、暂存稿冲突或预检失败）：优先把每条告警整理成简洁清晰的**无 emoji** Markdown 通知发到 Home Chat，逐条写明异常对象（期次或投递 key）、原因与建议操作；若仅有 `alerts` 且无其他待办，输出告警后即可结束，不要假造快讯。
 - `candidates` 按下列步骤核实。娱乐八卦、普通促销、免费领取、返利、抽奖、例行维护、普通融资与热榜冲高按 `dismiss` 处理。核实过的福利可留给早晚报。发布前按[快讯模板](../templates/breaking-output.md)检查全文。
 - `missing` 按原期次执行早报或晚报流程。每期提交一次完整定稿，等归档程序核对全部稿件再安排补报。
 - `chat` 中每条消息在 Home Chat 单独原样输出，包含末行标识。避免添加解释或合并多条回执。

@@ -14,9 +14,29 @@ export type BreakingDecision = {
   evidenceUrls: string[];
 };
 
+export type HealthAlertKind =
+  | "missed_edition"
+  | "stuck_delivery"
+  | "blocked_draft"
+  | "precheck_failed"
+  | "sync_failed";
+
+export interface HealthAlert {
+  id: string;
+  kind: HealthAlertKind;
+  severity: "warning" | "error";
+  title: string;
+  detail: string;
+  suggestion: string;
+  detectedAt: string;
+  editionId?: EditionId;
+  deliveryKey?: string;
+}
+
 export interface PendingWork {
   missing: EditionId[];
   chat: string[];
+  alerts?: HealthAlert[];
 }
 
 export interface SummaryHandoffRecord {
@@ -106,6 +126,16 @@ export class Handoff {
 
   async remove(key: string): Promise<void> {
     await fs.rm(this.file(key), { force: true });
+  }
+
+  async stat(key: string): Promise<{ mtimeMs: number } | undefined> {
+    try {
+      const s = await fs.stat(this.file(key));
+      return { mtimeMs: s.mtimeMs };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
   }
 
   async keys(prefix: string): Promise<string[]> {

@@ -231,6 +231,8 @@ describe("newsroom-archive config, vault archiver, sync & Orca bootstrap", () =>
     expect(plan).toHaveLength(4);
     expect(plan[0]?.args).toContain("tools");
     expect(plan[1]?.args).toContain("--runs-in");
+    expect(plan[1]?.args).toContain("new");
+    expect(plan[1]?.args).toContain("--results-to");
     expect(plan[1]?.args).toContain("chat");
     expect(plan[3]?.args).toContain("--precheck");
     expect(plan[0]?.args).toContain("node /abs/newsroom-mcp.js --config '/tmp/with spaces/newsroom.toml'");

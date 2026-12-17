@@ -205,8 +205,8 @@ function extractFeatures(raw: string): TextFeatures {
     const hasDigit = /\d/.test(token);
     if (
       /^cve-\d{4}-\d{4,}$/i.test(token) ||
-      (hasLetter && token.length >= 6) ||
-      (hasLetter && hasDigit && token.length >= 3)
+      (hasLetter && token.length >= 5) ||
+      (hasLetter && hasDigit && token.length >= 2)
     ) {
       strongLatin.add(token);
     }

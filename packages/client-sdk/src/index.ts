@@ -20,6 +20,9 @@ export interface NewsroomClientOptions {
   baseUrl: string;
   token?: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
 }
 
 export interface ServerEditionRecord {
@@ -52,15 +55,33 @@ export interface ServerBreakingCandidate {
   payload: Record<string, unknown>;
 }
 
+function isTransientFetchError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return true;
+  return /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR_|socket|network|timeout/i.test(
+    error.message
+  );
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
 export class NewsroomServerClient {
   private readonly baseUrl: string;
   private readonly token?: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly retries: number;
+  private readonly retryDelayMs: number;
 
   constructor(options: NewsroomClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.retries = options.retries ?? (options.fetchImpl ? 0 : 2);
+    this.retryDelayMs = options.retryDelayMs ?? 500;
   }
 
   private headers(): Record<string, string> {
@@ -73,17 +94,47 @@ export class NewsroomServerClient {
     return h;
   }
 
-  private async request<T>(method: string, pathAndQuery: string, body?: unknown): Promise<T> {
-    const res = await this.fetchImpl(`${this.baseUrl}${pathAndQuery}`, {
-      method,
-      headers: this.headers(),
-      body: body !== undefined ? JSON.stringify(body) : undefined
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`${method} ${pathAndQuery} failed with HTTP ${res.status}: ${text}`);
+  private async request<T>(
+    method: string,
+    pathAndQuery: string,
+    body?: unknown,
+    options?: { retryable?: boolean }
+  ): Promise<T> {
+    const allowRetry = options?.retryable ?? method === "GET";
+    const maxAttempts = allowRetry ? this.retries + 1 : 1;
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const res = await this.fetchImpl(`${this.baseUrl}${pathAndQuery}`, {
+          method,
+          headers: this.headers(),
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: this.timeoutMs > 0 ? AbortSignal.timeout(this.timeoutMs) : undefined
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          const err = new Error(`${method} ${pathAndQuery} failed with HTTP ${res.status}: ${text}`);
+          if (attempt + 1 < maxAttempts && isRetryableHttpStatus(res.status)) {
+            lastError = err;
+            const delay = this.retryDelayMs * (attempt + 1);
+            if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+            continue;
+          }
+          throw err;
+        }
+        return (await res.json()) as T;
+      } catch (err) {
+        lastError = err;
+        if (attempt + 1 < maxAttempts && isTransientFetchError(err)) {
+          const delay = this.retryDelayMs * (attempt + 1);
+          if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+        throw err;
+      }
     }
-    return (await res.json()) as T;
+    throw lastError;
   }
 
   async healthCheck(): Promise<{ ok: boolean; service: string; version: string }> {

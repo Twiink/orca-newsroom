@@ -147,7 +147,21 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
     await fs.mkdir(path.join(root, "vault/00-首页"), { recursive: true });
     await fs.writeFile(path.join(root, "vault/00-首页/阅读偏好.md"), "关注开源");
     const handoff = new Handoff(path.join(root, "data"));
-    await handoff.write("work", { missing: ["2026-12-13-AM"], chat: [] });
+    await handoff.write("work", {
+      missing: ["2026-12-13-AM"],
+      chat: [],
+      alerts: [
+        {
+          id: "missed_edition:2026-12-13-AM",
+          kind: "missed_edition",
+          severity: "error",
+          title: "2026-12-13-AM 早报逾期未完成定稿",
+          detail: "已超过预定时间 20 分钟仍未归档",
+          suggestion: "请补发",
+          detectedAt: "2026-12-13T01:20:00.000Z"
+        }
+      ]
+    });
     const serverClient = new NewsroomServerClient({
       baseUrl: "https://example.invalid",
       fetchImpl: async () => Response.json({ candidates: [{ candidateKey: "news", factHash: "hash" }] })
@@ -162,7 +176,11 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
     };
     try {
       expect(JSON.stringify(await call("get_watchlist"))).toContain("关注开源");
-      expect(await call("get_pending_work")).toMatchObject({ missing: ["2026-12-13-AM"], candidates: [{ candidateKey: "news" }] });
+      expect(await call("get_pending_work")).toMatchObject({
+        missing: ["2026-12-13-AM"],
+        alerts: [{ id: "missed_edition:2026-12-13-AM", kind: "missed_edition" }],
+        candidates: [{ candidateKey: "news" }]
+      });
       const decision = { candidate_key: "news", action: "publish", summary: "已核实" };
       expect((await call("stage_breaking_decision", decision)).error).toBe("missing_evidence");
       expect(await call("stage_breaking_decision", {
@@ -383,6 +401,20 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
     await fs.mkdir(path.join(vaultRoot, "06-知识收藏"), { recursive: true });
 
     await fs.writeFile(
+      path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 晚报.md"),
+      stringifyMarkdownNote(
+        { kind: "report", edition_id: "2026-12-15-PM" },
+        [
+          "# 全球开发者晚报 · 12 月 15 日",
+          "",
+          "## iDaily 今日全频道精选",
+          "",
+          "### 腾讯",
+          "- 微信上线声音清晰度增强功能，面向听障用户提升通话清晰度。"
+        ].join("\n")
+      )
+    );
+    await fs.writeFile(
       path.join(vaultRoot, "01-每日资讯/2026/12/2026-12-15 日报.md"),
       stringifyMarkdownNote(
         { kind: "report", edition_id: "2026-12-15-AM" },
@@ -448,6 +480,7 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
                   "",
                   "- **AWS 宣布 Aurora PostgreSQL 与 S3 表的集成**：打通事务库与数据湖。",
                   "- **国务院公布《生产安全事故隐患排查治理条例》**：2027 年施行。",
+                  "- **微信上线声音清晰度增强功能**：面向听障和老年用户改善通话体验。",
                   "- **Google 发布 Lyria 4 音乐生成模型**：支持段落控制。"
                 ].join("\n"),
                 tags: [],
@@ -482,9 +515,9 @@ describe("newsroom-mcp tool contract & security boundaries", () => {
       expect(triagedRes.isError).toBeFalsy();
       const triagedBody = JSON.parse((triagedRes.content as Array<{ text: string }>)[0]!.text);
       expect(triagedBody.triage.stats).toMatchObject({
-        totalItems: 3,
+        totalItems: 4,
         keptItems: 1,
-        skippedPreviousEdition: 1,
+        skippedPreviousEdition: 2,
         skippedMainPool: 1
       });
       expect(triagedBody.triage.promotionCandidates[0]).toMatchObject({

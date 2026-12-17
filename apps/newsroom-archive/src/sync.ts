@@ -125,7 +125,7 @@ export async function verifyPrimary(
   client: NewsroomServerClient,
   options: { retries?: number; retryDelayMs?: number } = {}
 ): Promise<void> {
-  const retries = options.retries ?? 2;
+  const retries = options.retries ?? 3;
   const retryDelayMs = options.retryDelayMs ?? 1500;
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {

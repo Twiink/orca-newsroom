@@ -123,16 +123,69 @@ export class StagingQueue {
     return path.join(this.inProgressDir, `${editionId}-r${revision}.json`);
   }
 
+  private inProgressSectionsDir(editionId: EditionId, revision: number): string {
+    parseEditionId(editionId);
+    if (!Number.isSafeInteger(revision) || revision < 1) {
+      throw new Error("Invalid draft revision");
+    }
+    return path.join(this.inProgressDir, `${editionId}-r${revision}.d`);
+  }
+
   private async readInProgressRaw(editionId: EditionId, revision: number): Promise<InProgressEditionDraft | null> {
     await this.ensureDirs();
-    const filePath = this.inProgressPath(editionId, revision);
+    const legacyPath = this.inProgressPath(editionId, revision);
+    let legacy: InProgressEditionDraft | null = null;
     try {
-      const raw = await fs.readFile(filePath, "utf8");
-      return JSON.parse(raw) as InProgressEditionDraft;
+      const raw = await fs.readFile(legacyPath, "utf8");
+      legacy = JSON.parse(raw) as InProgressEditionDraft;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+
+    const sectionsDir = this.inProgressSectionsDir(editionId, revision);
+    let sectionFiles: string[] = [];
+    try {
+      sectionFiles = (await fs.readdir(sectionsDir)).filter((f) => f.endsWith(".json")).sort();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+
+    if (!legacy && sectionFiles.length === 0) {
+      return null;
+    }
+
+    const sections: Record<string, EditionDraftSection> = { ...(legacy?.sections ?? {}) };
+    let createdAt = legacy?.createdAt ?? "";
+    let updatedAt = legacy?.updatedAt ?? "";
+
+    for (const file of sectionFiles) {
+      let parsed: EditionDraftSection;
+      try {
+        const raw = await fs.readFile(path.join(sectionsDir, file), "utf8");
+        parsed = JSON.parse(raw) as EditionDraftSection;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (!parsed?.sectionKey || typeof parsed.markdown !== "string") continue;
+      const prev = sections[parsed.sectionKey];
+      if (!prev || (parsed.updatedAt && (!prev.updatedAt || parsed.updatedAt >= prev.updatedAt))) {
+        sections[parsed.sectionKey] = parsed;
+      }
+      if (parsed.updatedAt) {
+        if (!createdAt || parsed.updatedAt < createdAt) createdAt = parsed.updatedAt;
+        if (!updatedAt || parsed.updatedAt > updatedAt) updatedAt = parsed.updatedAt;
+      }
+    }
+
+    const now = new Date().toISOString();
+    return {
+      editionId,
+      revision,
+      createdAt: createdAt || now,
+      updatedAt: updatedAt || now,
+      sections
+    };
   }
 
   private summarizeInProgress(state: InProgressEditionDraft): InProgressDraftSummary {
@@ -184,16 +237,7 @@ export class StagingQueue {
     }
 
     const now = new Date().toISOString();
-    const existing = await this.readInProgressRaw(input.editionId, input.revision);
-    const state: InProgressEditionDraft = existing ?? {
-      editionId: input.editionId,
-      revision: input.revision,
-      createdAt: now,
-      updatedAt: now,
-      sections: {}
-    };
-    state.updatedAt = now;
-    state.sections[input.sectionKey] = {
+    const section: EditionDraftSection = {
       sectionKey: input.sectionKey,
       order: input.order,
       title: input.title?.trim() || undefined,
@@ -203,11 +247,24 @@ export class StagingQueue {
       openSourcePicks: mergeOpenSourcePicks([input.openSourcePicks])
     };
 
-    const filePath = this.inProgressPath(input.editionId, input.revision);
-    const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    await fs.rename(tmpPath, filePath);
-    return this.summarizeInProgress(state);
+    // 每章节单独原子落盘，避免模型并行调用多个 write_edition_section 时读改写互相覆盖丢章。
+    const sectionsDir = this.inProgressSectionsDir(input.editionId, input.revision);
+    await fs.mkdir(sectionsDir, { recursive: true, mode: 0o700 });
+    const sectionFile = path.join(sectionsDir, `${input.sectionKey}.json`);
+    const tmpPath = `${sectionFile}.${randomUUID()}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(section, null, 2), { mode: 0o600 });
+    await fs.rename(tmpPath, sectionFile);
+
+    const state = await this.readInProgressRaw(input.editionId, input.revision);
+    return this.summarizeInProgress(
+      state ?? {
+        editionId: input.editionId,
+        revision: input.revision,
+        createdAt: now,
+        updatedAt: now,
+        sections: { [input.sectionKey]: section }
+      }
+    );
   }
 
   async getInProgressDraftStatus(editionId: EditionId, revision = 1): Promise<InProgressDraftSummary | null> {
@@ -243,7 +300,33 @@ export class StagingQueue {
   async clearInProgressDraft(editionId: EditionId, revision: number): Promise<void> {
     await this.ensureDirs();
     const filePath = this.inProgressPath(editionId, revision);
-    await fs.rm(filePath, { force: true });
+    const sectionsDir = this.inProgressSectionsDir(editionId, revision);
+    await Promise.all([
+      fs.rm(filePath, { force: true }),
+      fs.rm(sectionsDir, { recursive: true, force: true })
+    ]);
+  }
+
+  /**
+   * 清理超过 maxAgeMs 未更新的残留分章草稿，防止历史中断或未完成修订长期堆积。
+   */
+  async pruneStaleInProgressDrafts(maxAgeMs = 48 * 3600_000, nowMs = Date.now()): Promise<string[]> {
+    await this.ensureDirs();
+    const entries = await fs.readdir(this.inProgressDir, { withFileTypes: true });
+    const removed: string[] = [];
+    for (const entry of entries) {
+      const fullPath = path.join(this.inProgressDir, entry.name);
+      try {
+        const stat = await fs.stat(fullPath);
+        if (nowMs - stat.mtimeMs > maxAgeMs) {
+          await fs.rm(fullPath, { recursive: true, force: true });
+          removed.push(entry.name);
+        }
+      } catch {
+        // Ignore vanished entries
+      }
+    }
+    return removed;
   }
 
   async stageEditionDraft(draft: EditionDraftPayload): Promise<StagedDraftRecord> {
