@@ -35,7 +35,7 @@ describe("official sources", () => {
       }
       if (hostname === "www.pbc.gov.cn") return new Response(`<item><title><![CDATA[金融统计]]></title>
         <link><![CDATA[www.pbc.gov.cn/notice.html]]></link><pubDate>13 Dec 2026 16:00:00 GMT</pubDate></item>`);
-      if (hostname === "www.gov.cn") return Response.json([
+      if (hostname === "www.gov.cn" && pathname === "/zhengce/zuixin/ZUIXINZHENGCE.json") return Response.json([
         { TITLE: "原文", URL: "/zhengce/a.htm", DOCRELPUBTIME: "2026-12-14" },
         { TITLE: "异常", URL: "https://unrelated.invalid/a", DOCRELPUBTIME: "2026-12-14" },
         { TITLE: "无效日期", URL: "/bad", DOCRELPUBTIME: "2026-11-31" }
@@ -61,7 +61,10 @@ describe("official sources", () => {
       switch (hostname) {
         case "www.miit.gov.cn": return new Response(pathname === "/" ? '<li><span>2026-12-11</span><p><a href="/zwgk/zcwj/wjfb/tz/art/2026/doc.html" title="文件">文件</a></p></li>' : '');
         case "www.cac.gov.cn": return new Response('<li><h5><a href=//www.cac.gov.cn/2026-12/04/c_1234.htm target=_blank title="网信">网信</a></h5><div class="times">2026-12-04</div></li>');
-        case "www.ndrc.gov.cn": return new Response('<li><a href="./202612/t20261201_123.html">发改文件</a><ul><li><a href="../../jd/jd.html">次级解读</a></li></ul><span>2026/12/01</span></li>');
+        case "www.ndrc.gov.cn":
+          return pathname.includes("/jd/")
+            ? new Response("", { status: 503 })
+            : new Response('<li><a href="./202612/t20261201_123.html">发改文件</a><ul><li><a href="../../jd/jd.html">次级解读</a></li></ul><span>2026/12/01</span></li>');
         case "www.nda.gov.cn": return new Response('<li><a href="/sjj/zwgk/zcfb/1202/123_pc.html" title="数据">数据</a><span>2026.12.02</span></li>');
         case "fgk.chinatax.gov.cn": return new Response('<a href="/zcfgk/c123/c456/content.html"><p class="bt">税务文件</p><p class="cwrq">2026-12-14</p></a>');
         case "www.nhsa.gov.cn": return new Response('<li><span><a href="/art/2026/12/14/art_109_123.html" title="医保完整标题">医保...</a></span><span>2026-12-14</span></li>');
@@ -84,7 +87,9 @@ describe("official sources", () => {
       const { hostname, pathname } = new URL(String(url));
       switch (hostname) {
         case "www.mof.gov.cn":
-          return new Response(`<li><a href="https://szs.mof.gov.cn/zhengcefabu/202612/t20261214_4006479.htm" title='财政部公告调整消费税'>财政部公告</a><span>2026-12-14</span></li><li><a href="https://evil.invalid/t20261214_1.htm" title='外部'>外部</a><span>2026-12-14</span></li>`);
+          return pathname.includes("zhengcejiedu")
+            ? new Response("", { status: 503 })
+            : new Response(`<li><a href="https://szs.mof.gov.cn/zhengcefabu/202612/t20261214_4006479.htm" title='财政部公告调整消费税'>财政部公告</a><span>2026-12-14</span></li><li><a href="https://evil.invalid/t20261214_1.htm" title='外部'>外部</a><span>2026-12-14</span></li>`);
         case "www.mofcom.gov.cn":
           return Response.json({ data: { html: `<li><a href="/zwgk/zcfb/art/2026/art_6d09987a.html" title="商务部通知">商务部通知</a><span>[2026-12-14]</span></li>` } });
         case "api-docs.deepseek.com":
@@ -132,6 +137,65 @@ describe("official sources", () => {
     expect(items.find((a) => a.sourceId === "official-cn:aliyun-cloudnative")?.canonicalUrl).toBe("https://juejin.cn/post/7450001");
     expect(items.find((a) => a.sourceId === "official-cn:oceanbase")?.canonicalUrl).toBe("https://www.oceanbase.com/blog/ai-data");
     expect(items.find((a) => a.sourceId === "official-cn:dewu")?.canonicalUrl).toBe("https://tech.dewu.com/article?id=221");
+  });
+
+  it("parses political affairs and policy interpretation channels (gov yaowen/jiedu/lianbo, fmprc, mof-jd, ndrc-jd)", async () => {
+    const adapter = new ChinaOfficialSourceAdapter(async (url) => {
+      const { hostname, pathname } = new URL(String(url));
+      if (hostname === "www.gov.cn" && pathname === "/yaowen/liebiao/YAOWENLIEBIAO.json") {
+        return Response.json([
+          { TITLE: "中央经济工作会议在京举行", SUB_TITLE: "部署明年经济工作", URL: "https://www.gov.cn/yaowen/liebiao/202612/content_7089257.htm", DOCRELPUBTIME: "2026-12-14" }
+        ]);
+      }
+      if (hostname === "www.gov.cn" && pathname === "/zhengce/jiedu/ZCJD_QZ.json") {
+        return Response.json([
+          { TITLE: "新华时评：宏观政策有为，治理效能向优", SUB_TITLE: "", URL: "https://www.gov.cn/zhengce/202612/content_7089097.htm", DOCRELPUBTIME: "2026-12-14" }
+        ]);
+      }
+      if (hostname === "www.gov.cn" && pathname === "/lianbo/YAOWENLIEBIAO.json") {
+        return Response.json([
+          { TITLE: "两部门加强税贸协同推动大宗商品贸易规范发展", SUB_TITLE: "", URL: "https://www.gov.cn/lianbo/202612/content_7089253.htm", DOCRELPUBTIME: "2026-12-14" }
+        ]);
+      }
+      if (hostname === "www.fmprc.gov.cn") {
+        return new Response(`
+          <li><a href="./jzhsl_673025/202612/t20261214_12079330.shtml" target="_blank">2026年12月14日外交部发言人主持例行记者会</a>(2026-12-14)</li>
+          <li><a href="./dhdw_673027/202612/t20261213_12078000.shtml" target="_blank">外交部发言人就中美经贸磋商发表谈话</a>(2026-12-13)</li>
+        `);
+      }
+      if (hostname === "www.mof.gov.cn" && pathname.includes("zhengcejiedu")) {
+        return new Response(`<li><a href="https://szs.mof.gov.cn/zhengcejiedu/202612/t20261214_4006482.htm" title='三部门就消费税改革答记者问'>三部门答记者问</a><span>2026-12-14</span></li>`);
+      }
+      if (hostname === "www.ndrc.gov.cn" && pathname.includes("/jd/")) {
+        return new Response(`
+          <li><a href="./202612/t20261209_1410497.html" title="发改委就售电公司管理办法答记者问">发改委答记者问</a>
+            <div class="popbox"><ul><li><a href="../../zcfb/ghxwj/202612/t20261208_1410482.html">原文</a></li><li><a href="./202612/t20261209_1410497.html">弹窗重复项</a></li></ul></div>
+            <span>2026/12/09</span></li>
+        `);
+      }
+      return new Response("", { status: 503 });
+    }, () => now);
+
+    const { items } = await adapter.fetchArticles();
+    expect(items).toHaveLength(7);
+    expect(items.find((a) => a.sourceId === "official-cn:gov-yaowen")).toMatchObject({
+      title: "中央经济工作会议在京举行",
+      summary: "官网仅标注日期。 部署明年经济工作",
+      topics: ["政务", "date_only"]
+    });
+    expect(items.find((a) => a.sourceId === "official-cn:gov-jiedu")?.canonicalUrl).toBe("https://www.gov.cn/zhengce/202612/content_7089097.htm");
+    expect(items.find((a) => a.sourceId === "official-cn:gov-lianbo")?.canonicalUrl).toBe("https://www.gov.cn/lianbo/202612/content_7089253.htm");
+    expect(items.filter((a) => a.sourceId === "official-cn:fmprc").map((a) => a.canonicalUrl)).toEqual([
+      "https://www.fmprc.gov.cn/fyrbt_673021/jzhsl_673025/202612/t20261214_12079330.shtml",
+      "https://www.fmprc.gov.cn/fyrbt_673021/dhdw_673027/202612/t20261213_12078000.shtml"
+    ]);
+    expect(items.find((a) => a.sourceId === "official-cn:mof-jd")?.canonicalUrl).toBe("https://szs.mof.gov.cn/zhengcejiedu/202612/t20261214_4006482.htm");
+    const ndrcJd = items.filter((a) => a.sourceId === "official-cn:ndrc-jd");
+    expect(ndrcJd).toHaveLength(1);
+    expect(ndrcJd[0]).toMatchObject({
+      title: "发改委就售电公司管理办法答记者问",
+      canonicalUrl: "https://www.ndrc.gov.cn/xxgk/jd/jd/202612/t20261209_1410497.html"
+    });
   });
 
   it("skips disabled subscriptions on both pages without blocking the cursor", async () => {

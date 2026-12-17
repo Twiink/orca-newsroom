@@ -214,6 +214,57 @@ describe("brief triage & section validation helpers", () => {
     );
   });
 
+  it("promotes pure-Chinese national politics and macro policy bullets from 政务 and 综合 without dropping tech items", () => {
+    const triaged = triageBriefs({
+      briefs: [
+        {
+          source: "iDaily",
+          channel: "政务",
+          issueId: "idaily:政务:2026-12-17",
+          revision: 1,
+          title: "iDaily 政务",
+          receivedAt: "2026-12-17T00:03:00Z",
+          rawMarkdown: [
+            "- **中央经济工作会议定调明年财政货币与就业优先政策**：明确保持必要财政赤字与支出强度，同步推动民营经济稳预期。",
+            "- **某地举办民俗文化节活动**：当地周末举办传统文化市集活动。"
+          ].join("\n")
+        },
+        {
+          source: "iDaily",
+          channel: "综合",
+          issueId: "idaily:综合:2026-12-17",
+          revision: 1,
+          title: "iDaily 综合",
+          receivedAt: "2026-12-17T00:03:00Z",
+          rawMarkdown: [
+            "- **国务院常务会议部署扩内需与服务消费支持措施**：明确多部门协同推进稳就业与重点领域消费政策落地。",
+            "- **周末全国多地晴好天气适合出行**：气象部门提醒注意昼夜温差。"
+          ].join("\n")
+        },
+        {
+          source: "iDaily",
+          channel: "开发",
+          issueId: "idaily:开发:2026-12-17",
+          revision: 1,
+          title: "iDaily 开发",
+          receivedAt: "2026-12-17T00:03:00Z",
+          rawMarkdown: "- **Node.js 24.22 发布修复 HTTP/2 漏洞 CVE-2026-9999**：建议生产环境尽快升级。"
+        }
+      ]
+    });
+
+    const headlines = triaged.promotionCandidates.map((c) => c.headline);
+    expect(headlines).toEqual(
+      expect.arrayContaining([
+        "中央经济工作会议定调明年财政货币与就业优先政策",
+        "国务院常务会议部署扩内需与服务消费支持措施",
+        "Node.js 24.22 发布修复 HTTP/2 漏洞 CVE-2026-9999"
+      ])
+    );
+    expect(headlines).not.toContain("某地举办民俗文化节活动");
+    expect(headlines).not.toContain("周末全国多地晴好天气适合出行");
+  });
+
   it("normalizes repo keys, enforces community thread links, and catches empty placeholder sections", () => {
     expect(normalizeRepoUrlKey("https://github.com/t8y2/motty/releases/tag/v1.0")).toBe(
       "https://github.com/t8y2/motty"

@@ -66,7 +66,7 @@ export function buildOrcaBootstrapPlan(
         "--timezone",
         tz,
         "--prompt",
-        "按 newsroom Skill 的 morning-report.md 流程读取当期早报清单、原始简报、早间榜单、Follow Builders 与阅读偏好，分板块核实原文后使用 write_edition_section 逐章撰写详尽报告，再调用 finalize_edition_draft 组装定稿并提交 1,500–2,500 字摘要；若工具返回 chatCopy，将其作为独立消息原样输出到 Home Chat，否则由归档程序投递。",
+        "按 newsroom Skill 的 morning-report.md 流程读取当期早报清单、原始简报、早间榜单、Follow Builders 与阅读偏好，分板块核实原文后使用 write_edition_section 逐章撰写详尽报告（重大国际政治/大国动向与隔夜重要政务按需增量深解，不压缩技术与开源板块），再调用 finalize_edition_draft 组装定稿并提交 1,500–2,800 字摘要；若工具返回 chatCopy，将其作为独立消息原样输出到 Home Chat，否则由归档程序投递。",
         "--json"
       ]
     },
@@ -93,7 +93,7 @@ export function buildOrcaBootstrapPlan(
         "--timezone",
         tz,
         "--prompt",
-        "按 newsroom Skill 的 evening-report.md 流程核对早报待确认事项、白天新增原文、国内论坛讨论、全频道 iDaily 简报、Follow Builders 与早晚榜单变化，使用 write_edition_section 逐章撰写详尽报告，再调用 finalize_edition_draft 组装定稿并提交 1,500–2,500 字摘要；若工具返回 chatCopy，将其作为独立消息原样输出到 Home Chat，否则由归档程序投递。",
+        "按 newsroom Skill 的 evening-report.md 流程核对早报待确认事项、白天新增原文、国家政治与宏观政策解读、国内论坛讨论、全频道 iDaily 简报、Follow Builders 与早晚榜单变化，使用 write_edition_section 逐章撰写详尽报告（国家政治与宏观政策按需增量深解，不压缩其他板块），再调用 finalize_edition_draft 组装定稿并提交 1,500–2,800 字摘要；若工具返回 chatCopy，将其作为独立消息原样输出到 Home Chat，否则由归档程序投递。",
         "--json"
       ]
     },

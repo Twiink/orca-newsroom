@@ -59,6 +59,7 @@ const PRIORITY_PROMOTION_CHANNELS = new Set([
   "科技",
   "政务",
   "财经",
+  "综合",
   "OpenAI",
   "Google",
   "苹果",
@@ -66,6 +67,9 @@ const PRIORITY_PROMOTION_CHANNELS = new Set([
   "腾讯",
   "阿里巴巴"
 ]);
+
+const POLITICAL_MACRO_SIGNAL =
+  /(?:中央(?:经济工作|政治局|财经|金融|农村工作)|全国人大|全国政协|国务院(?:常务会议|办公厅|关税|食安办)|中共中央|全会|两会|十五五|财政部|发改委|央行|中国人民银行|商务部|外交部|网信办|工信部|税务总局|医保局|市场监管|消费税|关税|降准|降息|赤字|国债|就业优先|民营经济|体制改革|立法|峰会|中美|中欧|地缘|制裁|停火|大选)/;
 
 const LATIN_STOPWORDS = new Set([
   "ai",
@@ -161,7 +165,39 @@ const CJK_STOP_PHRASES = [
   "引发",
   "助力",
   "进一步",
-  "标志"
+  "标志",
+  "会议",
+  "政策",
+  "明确",
+  "部署",
+  "落实",
+  "措施",
+  "举措",
+  "部门",
+  "重点",
+  "协同",
+  "印发",
+  "通知",
+  "提出",
+  "要求",
+  "加强",
+  "促进",
+  "意见",
+  "方案",
+  "开展",
+  "加快",
+  "深化",
+  "完善",
+  "优化",
+  "聚焦",
+  "围绕",
+  "召开",
+  "传达",
+  "学习",
+  "贯彻",
+  "精神",
+  "落地",
+  "全面"
 ];
 
 const GENERIC_PROMOTION_NOISE =
@@ -336,12 +372,15 @@ function extractReportSegments(markdown: string): TextFeatures[] {
 function promotionSignalScore(bullet: ParsedBriefBullet, channel: string): number {
   if (GENERIC_PROMOTION_NOISE.test(bullet.headline)) return -1;
   let score = 0;
-  if (["开发", "安全", "人工智能", "科技"].includes(channel)) score += 3;
-  else if (["政务", "财经"].includes(channel)) score += 2;
+  if (["开发", "安全", "人工智能", "科技", "政务"].includes(channel)) score += 3;
+  else if (channel === "财经") score += 2;
   else score += 1;
 
   const text = bullet.text;
   if (/(?:CVE-\d{4}-\d+|漏洞|紧急状态|攻击|罚款|重罚|收购|开源|停止|停更|维护|集成|发布|推出|协议|条例|出口|芯片|融资|亿|万|%|\d+\.\d+)/i.test(text)) {
+    score += 3;
+  }
+  if (POLITICAL_MACRO_SIGNAL.test(text)) {
     score += 3;
   }
   if (/[A-Z][A-Za-z0-9.+_-]{2,}/.test(bullet.headline)) {
@@ -456,7 +495,7 @@ export function triageBriefs(params: {
     });
   }
 
-  const maxPromos = params.maxPromotionCandidates ?? 18;
+  const maxPromos = params.maxPromotionCandidates ?? 22;
   const promotionCandidates = scoredPromotions
     .sort((a, b) => b.score - a.score)
     .slice(0, maxPromos)

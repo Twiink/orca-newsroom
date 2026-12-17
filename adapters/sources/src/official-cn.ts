@@ -25,6 +25,7 @@ interface Channel {
   body?: string;
   contentType?: string;
   allowedLinkHosts?: string[];
+  maxBytes?: number;
 }
 
 function plain(text: string): string {
@@ -61,10 +62,28 @@ function rss(text: string): Notice[] {
 }
 
 function ndrc(text: string): Notice[] {
-  // 部分通知附多条政策解读，列表日期在嵌套的解读列表之后。
-  return links(text.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<a\s+href="\.\.\/[^"]*"[^>]*>[\s\S]*?<\/a>/gi, ""),
-    /^\.\/\d{6}\/t\d+_\d+\.html$/, /<span>(\d{4}\/\d{2}\/\d{2})<\/span>/);
+  // 部分通知与解读列表内嵌 popbox 相关链接与脚本，先剥离嵌套块再提取顶层条目与日期。
+  return links(
+    text
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<div\s+class="popbox"[^>]*>[\s\S]*?<\/div>/gi, "")
+      .replace(/<a\s+href="\.\.\/[^"]*"[^>]*>[\s\S]*?<\/a>/gi, ""),
+    /^\.\/\d{6}\/t\d+_\d+\.html$/,
+    /<span>(\d{4}\/\d{2}\/\d{2})<\/span>/
+  );
+}
+
+function govJson(text: string): Notice[] {
+  return (JSON.parse(text) as Array<Record<string, string>>).slice(0, 40).map((item) => {
+    const sub = plain(item["SUB_TITLE"] ?? "");
+    return {
+      title: plain(item["TITLE"] ?? ""),
+      url: item["URL"] ?? "",
+      date: item["DOCRELPUBTIME"] ?? "",
+      detail: sub ? sub.slice(0, 300) : undefined
+    };
+  });
 }
 
 function wechat(text: string): Notice[] {
@@ -233,9 +252,24 @@ const nhsa = (text: string) => links(text, /^\/art\/\d{4}\/\d+\/\d+\/art_/, /<sp
 const channels: Channel[] = [
   {
     key: "gov", name: "中国政府网 · 最新政策", url: "https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json",
-    parse: (s) => (JSON.parse(s) as Array<Record<string, string>>).slice(0, 40).map((item) => ({
-      title: plain(item['TITLE'] ?? ''), url: item['URL'] ?? '', date: item['DOCRELPUBTIME'] ?? ''
-    }))
+    parse: govJson
+  },
+  {
+    key: "gov-yaowen", name: "中国政府网 · 政务要闻", url: "https://www.gov.cn/yaowen/liebiao/YAOWENLIEBIAO.json",
+    parse: govJson
+  },
+  {
+    key: "gov-jiedu", name: "中国政府网 · 政策解读", url: "https://www.gov.cn/zhengce/jiedu/ZCJD_QZ.json",
+    parse: govJson,
+    maxBytes: 6_000_000
+  },
+  {
+    key: "gov-lianbo", name: "中国政府网 · 政务联播", url: "https://www.gov.cn/lianbo/YAOWENLIEBIAO.json",
+    parse: govJson
+  },
+  {
+    key: "fmprc", name: "外交部 · 发言人表态与例行记者会", url: "https://www.fmprc.gov.cn/fyrbt_673021/",
+    parse: (s) => links(s, /^\.\/[a-z0-9_]+\/\d{6}\/t\d+_\d+\.shtml$/i, /\((\d{4}-\d{2}-\d{2})\)/)
   },
   {
     key: "miit", name: "工信部 · 首页政策文件", url: "https://www.miit.gov.cn/",
@@ -266,12 +300,18 @@ const channels: Channel[] = [
     allowSubdomain: "mof.gov.cn"
   },
   {
+    key: "mof-jd", name: "财政部 · 政策解读", url: "https://www.mof.gov.cn/zhengwuxinxi/zhengcejiedu/",
+    parse: (s) => links(s, /^https?:\/\/[a-z0-9-]+\.mof\.gov\.cn\/.*\/t\d+_\d+\.htm$/i, /<span>(\d{4}-\d{2}-\d{2})<\/span>/),
+    allowSubdomain: "mof.gov.cn"
+  },
+  {
     key: "mofcom", name: "商务部 · 政策发布",
     url: "https://www.mofcom.gov.cn/api-gateway/jpaas-publish-server/front/page/build/unit?parseType=bulidstatic&webId=8f43c7ad3afc411fb56f281724b73708&tplSetId=52551ea0e2c14bca8c84792f7aa37ead&pageType=column&tagId=%E5%88%86%E9%A1%B5%E5%88%97%E8%A1%A8&editType=null&pageId=fc8bdff48fa345a48b651c1285b70b8f",
     parse: (s) => links(JSON.parse(s).data.html, /\/zwgk\/zcfb\/art\/\d{4}\/art_/, /<span>\[(\d{4}-\d{2}-\d{2})\]<\/span>/)
   },
   { key: "ndrc", name: "国家发改委 · 通知", url: "https://www.ndrc.gov.cn/xxgk/zcfb/tz/", parse: ndrc },
   { key: "ndrc-orders", name: "国家发改委 · 委令", url: "https://www.ndrc.gov.cn/xxgk/zcfb/fzggwl/", parse: ndrc },
+  { key: "ndrc-jd", name: "国家发改委 · 政策解读", url: "https://www.ndrc.gov.cn/xxgk/jd/jd/", parse: ndrc },
   { key: "nhsa", name: "国家医保局 · 政策法规", url: "https://www.nhsa.gov.cn/col/col104/index.html", parse: nhsa },
   { key: "nhsa-notices", name: "国家医保局 · 通知公告", url: "https://www.nhsa.gov.cn/col/col109/index.html", parse: nhsa },
   {
@@ -392,7 +432,7 @@ export class ChinaOfficialSourceAdapter implements SourceAdapter {
         const chunk = await reader.read();
         if (chunk.done) break;
         size += chunk.value.length;
-        if (size > 3_000_000) { await reader.cancel(); throw new Error("size_limit"); }
+        if (size > (channel.maxBytes ?? 3_000_000)) { await reader.cancel(); throw new Error("size_limit"); }
         chunks.push(chunk.value);
       }
       const now = this.nowImpl();
